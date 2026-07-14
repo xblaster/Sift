@@ -21,9 +21,84 @@
 //! ```
 
 use chrono::{NaiveDate, Datelike};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::io;
+
+use crate::hash;
+use crate::network_io;
+
+/// Replaces characters that are invalid in Windows/SMB folder names.
+///
+/// Location names coming from the GeoNames database may contain characters
+/// like `/` or `:` that cannot be used in folder names on SMB shares.
+///
+/// # Examples
+///
+/// ```
+/// # use sift::organization;
+/// assert_eq!(organization::sanitize_folder_name("Foo/Bar: Baz"), "Foo_Bar_ Baz");
+/// ```
+pub fn sanitize_folder_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c => c,
+        })
+        .collect()
+}
+
+/// Resolves a collision-free destination path inside `dest_dir`.
+///
+/// Behavior when a file already exists at the natural destination:
+/// * identical content (same Blake3 hash) - returns the existing path with
+///   `already_present = true` so the caller can skip the copy (idempotence)
+/// * different content - appends `_1`, `_2`, ... to the file stem until a
+///   free name is found, so distinct photos sharing a name are never
+///   silently overwritten
+fn resolve_destination(
+    source: &Path,
+    dest_dir: &Path,
+    file_name: &OsStr,
+) -> io::Result<(PathBuf, bool)> {
+    let candidate = dest_dir.join(file_name);
+    if !candidate.exists() {
+        return Ok((candidate, false));
+    }
+
+    let source_hash = hash::hash_file(source)?;
+    if hash::hash_file(&candidate)? == source_hash {
+        return Ok((candidate, true));
+    }
+
+    let name_path = Path::new(file_name);
+    let stem = name_path
+        .file_stem()
+        .unwrap_or(file_name)
+        .to_string_lossy()
+        .to_string();
+    let extension = name_path.extension().map(|e| e.to_string_lossy().to_string());
+
+    for i in 1..10_000u32 {
+        let numbered = match &extension {
+            Some(ext) => format!("{}_{}.{}", stem, i, ext),
+            None => format!("{}_{}", stem, i),
+        };
+        let candidate = dest_dir.join(&numbered);
+        if !candidate.exists() {
+            return Ok((candidate, false));
+        }
+        if hash::hash_file(&candidate)? == source_hash {
+            return Ok((candidate, true));
+        }
+    }
+
+    Err(io::Error::other(format!(
+        "Too many name collisions for {:?} in {:?}",
+        file_name, dest_dir
+    )))
+}
 
 /// Organizes a file into a chronological folder structure (YYYY/MM/DD).
 ///
@@ -38,7 +113,8 @@ use std::io;
 ///
 /// # Returns
 ///
-/// * `Ok(PathBuf)` - Path to the copied file in the destination
+/// * `Ok((PathBuf, bool))` - Destination path and whether the file was
+///   actually copied (`false` = an identical copy was already there)
 /// * `Err(io::Error)` - If the operation fails
 ///
 /// # Examples
@@ -47,19 +123,19 @@ use std::io;
 /// # use sift::organization;
 /// # use chrono::NaiveDate;
 /// let date = NaiveDate::from_ymd_opt(2023, 10, 15).unwrap();
-/// let result = organization::organize_by_date(
+/// let (dest, copied) = organization::organize_by_date(
 ///     "photo.jpg",
 ///     "/organized_photos",
 ///     date
 /// )?;
-/// assert!(result.exists());
+/// assert!(dest.exists());
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn organize_by_date<P: AsRef<Path>>(
     source_file: P,
     dest_root: P,
     date: NaiveDate,
-) -> io::Result<PathBuf> {
+) -> io::Result<(PathBuf, bool)> {
     let source = source_file.as_ref();
     let root = dest_root.as_ref();
 
@@ -80,12 +156,14 @@ pub fn organize_by_date<P: AsRef<Path>>(
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid file name"))?;
 
-    let dest_file = dest_dir.join(file_name);
+    let (dest_file, already_present) = resolve_destination(source, &dest_dir, file_name)?;
 
-    // Copy file (not move, to preserve source)
-    fs::copy(source, &dest_file)?;
+    // Copy file (not move, to preserve source); skip if identical copy exists
+    if !already_present {
+        network_io::copy_file_with_retries(source, &dest_file)?;
+    }
 
-    Ok(dest_file)
+    Ok((dest_file, !already_present))
 }
 
 /// Organizes a file into a chronological folder structure with geographic location.
@@ -126,7 +204,7 @@ pub fn organize_by_date_and_location<P: AsRef<Path>>(
     dest_root: P,
     date: NaiveDate,
     location: &str,
-) -> io::Result<PathBuf> {
+) -> io::Result<(PathBuf, bool)> {
     let source = source_file.as_ref();
     let root = dest_root.as_ref();
 
@@ -136,7 +214,7 @@ pub fn organize_by_date_and_location<P: AsRef<Path>>(
         date.year(),
         date.month(),
         date.day(),
-        location
+        sanitize_folder_name(location)
     );
     let dest_dir = root.join(&chrono_path);
 
@@ -148,10 +226,12 @@ pub fn organize_by_date_and_location<P: AsRef<Path>>(
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid file name"))?;
 
-    let dest_file = dest_dir.join(file_name);
-    fs::copy(source, &dest_file)?;
+    let (dest_file, already_present) = resolve_destination(source, &dest_dir, file_name)?;
+    if !already_present {
+        network_io::copy_file_with_retries(source, &dest_file)?;
+    }
 
-    Ok(dest_file)
+    Ok((dest_file, !already_present))
 }
 
 #[cfg(test)]
@@ -170,7 +250,7 @@ mod tests {
         source_file.flush()?;
 
         let date = NaiveDate::from_ymd_opt(2023, 10, 15).unwrap();
-        let result = organize_by_date(source_file.path(), dest_dir.path(), date)?;
+        let (result, _) = organize_by_date(source_file.path(), dest_dir.path(), date)?;
 
         assert!(result.exists());
         assert!(result.to_string_lossy().contains("2023/10/15"));
@@ -187,7 +267,7 @@ mod tests {
         source_file.flush()?;
 
         let date = NaiveDate::from_ymd_opt(2024, 12, 25).unwrap();
-        let result = organize_by_date(source_file.path(), dest_dir.path(), date)?;
+        let (result, _) = organize_by_date(source_file.path(), dest_dir.path(), date)?;
 
         // Check that all parent directories were created
         assert!(result.parent().unwrap().exists());
@@ -207,11 +287,92 @@ mod tests {
         source_file.flush()?;
 
         let date = NaiveDate::from_ymd_opt(2023, 6, 20).unwrap();
-        let result = organize_by_date(source_file.path(), dest_dir.path(), date)?;
+        let (result, _) = organize_by_date(source_file.path(), dest_dir.path(), date)?;
 
         let copied_content = fs::read(&result)?;
         assert_eq!(copied_content, test_content);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_organize_by_date_collision_different_content() -> io::Result<()> {
+        let source_dir = tempdir()?;
+        let dest_dir = tempdir()?;
+        let date = NaiveDate::from_ymd_opt(2023, 10, 15).unwrap();
+
+        // Two different files with the same name (from different source subdirs)
+        let sub_a = source_dir.path().join("a");
+        let sub_b = source_dir.path().join("b");
+        fs::create_dir_all(&sub_a)?;
+        fs::create_dir_all(&sub_b)?;
+        let file_a = sub_a.join("photo.jpg");
+        let file_b = sub_b.join("photo.jpg");
+        fs::write(&file_a, b"content A")?;
+        fs::write(&file_b, b"content B - totally different")?;
+
+        let (dest_a, copied_a) = organize_by_date(file_a.as_path(), dest_dir.path(), date)?;
+        let (dest_b, copied_b) = organize_by_date(file_b.as_path(), dest_dir.path(), date)?;
+
+        assert!(copied_a && copied_b, "Both distinct files must be copied");
+        assert_ne!(dest_a, dest_b, "Second file must not overwrite the first");
+        assert!(dest_b.to_string_lossy().contains("photo_1"));
+        assert_eq!(fs::read(&dest_a)?, b"content A");
+        assert_eq!(fs::read(&dest_b)?, b"content B - totally different");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_organize_by_date_identical_content_idempotent() -> io::Result<()> {
+        let source_dir = tempdir()?;
+        let dest_dir = tempdir()?;
+        let date = NaiveDate::from_ymd_opt(2023, 10, 15).unwrap();
+
+        let file = source_dir.path().join("photo.jpg");
+        fs::write(&file, b"same content")?;
+
+        let (dest_1, copied_1) = organize_by_date(file.as_path(), dest_dir.path(), date)?;
+        let (dest_2, copied_2) = organize_by_date(file.as_path(), dest_dir.path(), date)?;
+
+        assert!(copied_1, "First pass must copy");
+        assert!(!copied_2, "Second pass must detect the identical copy and skip");
+        assert_eq!(dest_1, dest_2, "Re-organizing identical file must reuse the same destination");
+
+        // Only one file in the destination day folder
+        let day_dir = dest_1.parent().unwrap();
+        let count = fs::read_dir(day_dir)?.count();
+        assert_eq!(count, 1, "No duplicate copies should be created");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_sanitize_folder_name() {
+        assert_eq!(sanitize_folder_name("Paris"), "Paris");
+        assert_eq!(sanitize_folder_name("Foo/Bar"), "Foo_Bar");
+        assert_eq!(sanitize_folder_name("A:B*C?D\"E<F>G|H\\I"), "A_B_C_D_E_F_G_H_I");
+        assert_eq!(sanitize_folder_name(""), "");
+    }
+
+    #[test]
+    fn test_organize_by_date_and_location_sanitizes_name() -> io::Result<()> {
+        let source_dir = tempdir()?;
+        let dest_dir = tempdir()?;
+        let date = NaiveDate::from_ymd_opt(2023, 10, 15).unwrap();
+
+        let file = source_dir.path().join("photo.jpg");
+        fs::write(&file, b"data")?;
+
+        let (result, _) = organize_by_date_and_location(
+            file.as_path(),
+            dest_dir.path(),
+            date,
+            "Val/Thorens",
+        )?;
+
+        assert!(result.exists());
+        assert!(result.to_string_lossy().contains("Val_Thorens"));
         Ok(())
     }
 
@@ -225,7 +386,7 @@ mod tests {
         source_file.flush()?;
 
         let date = NaiveDate::from_ymd_opt(2023, 10, 15).unwrap();
-        let result = organize_by_date_and_location(
+        let (result, _) = organize_by_date_and_location(
             source_file.path(),
             dest_dir.path(),
             date,
@@ -251,7 +412,7 @@ mod tests {
             source_file.write_all(b"Test")?;
             source_file.flush()?;
 
-            let result = organize_by_date_and_location(
+            let (result, _) = organize_by_date_and_location(
                 source_file.path(),
                 dest_dir.path(),
                 date,
@@ -274,7 +435,7 @@ mod tests {
         source_file.flush()?;
 
         let date = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
-        let result = organize_by_date(source_file.path(), dest_dir.path(), date)?;
+        let (result, _) = organize_by_date(source_file.path(), dest_dir.path(), date)?;
 
         assert!(result.to_string_lossy().contains("2024/01/01"));
 
@@ -293,7 +454,7 @@ mod tests {
         let source_filename = source_file.path().file_name().unwrap().to_str().unwrap();
 
         let date = NaiveDate::from_ymd_opt(2023, 7, 4).unwrap();
-        let result = organize_by_date(source_file.path(), dest_dir.path(), date)?;
+        let (result, _) = organize_by_date(source_file.path(), dest_dir.path(), date)?;
 
         let dest_filename = result.file_name().unwrap().to_str().unwrap();
         assert_eq!(source_filename, dest_filename);
@@ -314,7 +475,7 @@ mod tests {
             source_file.write_all(b"Test")?;
             source_file.flush()?;
 
-            let result = organize_by_date_and_location(
+            let (result, _) = organize_by_date_and_location(
                 source_file.path(),
                 dest_dir.path(),
                 date,

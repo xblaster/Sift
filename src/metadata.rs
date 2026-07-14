@@ -49,18 +49,144 @@ pub fn extract_exif_date<P: AsRef<Path>>(path: P) -> Option<NaiveDate> {
     let mut reader = io::BufReader::new(file);
     let exifreader = exif::Reader::new();
     let exif = exifreader.read_from_container(&mut reader).ok()?;
+    date_from_exif(&exif)
+}
 
-    if let Some(field) = exif.get_field(Tag::DateTimeOriginal, In::PRIMARY) {
-        let value = format!("{}", field.display_value());
-        // EXIF date format is usually "YYYY:MM:DD HH:MM:SS"
-        if value.len() >= 10 {
-            let year = value[0..4].parse::<i32>().ok()?;
-            let month = value[5..7].parse::<u32>().ok()?;
-            let day = value[8..10].parse::<u32>().ok()?;
-            return NaiveDate::from_ymd_opt(year, month, day);
-        }
+/// EXIF fields relevant to organization, extracted in a single parse.
+///
+/// Produced by [`extract_exif_quick`], which opens and parses the file once
+/// for both the capture date and GPS coordinates, instead of one full EXIF
+/// parse per field. On network storage this halves the metadata reads.
+#[derive(Debug, Clone, Default)]
+pub struct QuickExif {
+    /// Capture date from `DateTimeOriginal`, if present
+    pub date: Option<NaiveDate>,
+    /// GPS coordinates in decimal degrees, if present and valid
+    pub gps: Option<(f64, f64)>,
+}
+
+/// Extracts date and (optionally) GPS from a photo in a single EXIF parse.
+///
+/// The EXIF reader only consumes the metadata segment at the start of the
+/// file, so this never reads the full image content. All failures (missing
+/// file, no EXIF, corrupt tags) yield empty fields rather than errors.
+///
+/// # Arguments
+///
+/// * `path` - Path to the photo file
+/// * `with_gps` - Also extract GPS coordinates (skip the work when clustering is off)
+pub fn extract_exif_quick<P: AsRef<Path>>(path: P, with_gps: bool) -> QuickExif {
+    let mut quick = QuickExif::default();
+
+    let Ok(file) = fs::File::open(path) else {
+        return quick;
+    };
+    let mut reader = io::BufReader::new(file);
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
+        return quick;
+    };
+
+    quick.date = date_from_exif(&exif);
+    if with_gps {
+        quick.gps = gps_from_exif(&exif);
+    }
+    quick
+}
+
+/// Reads `DateTimeOriginal` from an already-parsed EXIF block.
+fn date_from_exif(exif: &exif::Exif) -> Option<NaiveDate> {
+    let field = exif.get_field(Tag::DateTimeOriginal, In::PRIMARY)?;
+    let value = format!("{}", field.display_value());
+    // EXIF date format is usually "YYYY:MM:DD HH:MM:SS"
+    if value.len() >= 10 {
+        let year = value[0..4].parse::<i32>().ok()?;
+        let month = value[5..7].parse::<u32>().ok()?;
+        let day = value[8..10].parse::<u32>().ok()?;
+        return NaiveDate::from_ymd_opt(year, month, day);
     }
     None
+}
+
+/// Converts GPS DMS (degrees, minutes, seconds) coordinates to decimal degrees.
+///
+/// # Arguments
+///
+/// * `degrees` - Degrees component
+/// * `minutes` - Minutes component
+/// * `seconds` - Seconds component
+/// * `negative` - Whether the coordinate is in the southern/western hemisphere
+///
+/// # Examples
+///
+/// ```
+/// # use sift::metadata;
+/// let lat = metadata::dms_to_decimal(48.0, 51.0, 24.0, false);
+/// assert!((lat - 48.8567).abs() < 0.001); // Paris latitude
+/// ```
+pub fn dms_to_decimal(degrees: f64, minutes: f64, seconds: f64, negative: bool) -> f64 {
+    let coord = degrees + minutes / 60.0 + seconds / 3600.0;
+    if negative { -coord } else { coord }
+}
+
+/// Extracts GPS coordinates (latitude, longitude) from a photo's EXIF data.
+///
+/// Returns `None` when EXIF or GPS tags are missing, when coordinates are out
+/// of valid range, or for the (0, 0) "null island" placeholder some cameras
+/// write when no GPS fix was available.
+///
+/// # Arguments
+///
+/// * `path` - Path to the photo file
+///
+/// # Returns
+///
+/// * `Some((lat, lon))` - Decimal degrees; negative for south/west
+/// * `None` - If GPS data is missing or invalid
+pub fn extract_gps<P: AsRef<Path>>(path: P) -> Option<(f64, f64)> {
+    let file = fs::File::open(path).ok()?;
+    let mut reader = io::BufReader::new(file);
+    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+    gps_from_exif(&exif)
+}
+
+/// Reads GPS coordinates from an already-parsed EXIF block.
+fn gps_from_exif(exif: &exif::Exif) -> Option<(f64, f64)> {
+    let lat = gps_coordinate(exif, Tag::GPSLatitude, Tag::GPSLatitudeRef, b'S')?;
+    let lon = gps_coordinate(exif, Tag::GPSLongitude, Tag::GPSLongitudeRef, b'W')?;
+
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
+    if lat == 0.0 && lon == 0.0 {
+        return None;
+    }
+
+    Some((lat, lon))
+}
+
+/// Reads one GPS coordinate (DMS rational triplet + hemisphere ref) from EXIF.
+fn gps_coordinate(exif: &exif::Exif, tag: Tag, ref_tag: Tag, negative_ref: u8) -> Option<f64> {
+    let field = exif.get_field(tag, In::PRIMARY)?;
+    let dms = match &field.value {
+        exif::Value::Rational(values) if values.len() >= 3 => values,
+        _ => return None,
+    };
+
+    let negative = match exif.get_field(ref_tag, In::PRIMARY).map(|f| &f.value) {
+        Some(exif::Value::Ascii(values)) => values
+            .first()
+            .and_then(|v| v.first())
+            .map(|&c| c.to_ascii_uppercase() == negative_ref)
+            .unwrap_or(false),
+        _ => false,
+    };
+
+    Some(dms_to_decimal(
+        dms[0].to_f64(),
+        dms[1].to_f64(),
+        dms[2].to_f64(),
+        negative,
+    ))
 }
 
 /// Extracts the date taken from a photo file.
@@ -383,6 +509,58 @@ mod tests {
         let path = Path::new("IMG_20200101_999.jpg");
         let date = extract_date_with_fallback(path);
         assert_eq!(date, Some(NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()));
+    }
+
+    #[test]
+    fn test_dms_to_decimal_positive() {
+        let coord = dms_to_decimal(48.0, 51.0, 24.0, false);
+        assert!((coord - 48.8567).abs() < 0.001, "Paris latitude, got {}", coord);
+    }
+
+    #[test]
+    fn test_dms_to_decimal_negative() {
+        let coord = dms_to_decimal(122.0, 25.0, 9.8, true);
+        assert!((coord + 122.4194).abs() < 0.001, "San Francisco longitude, got {}", coord);
+    }
+
+    #[test]
+    fn test_dms_to_decimal_zero() {
+        assert_eq!(dms_to_decimal(0.0, 0.0, 0.0, false), 0.0);
+        assert_eq!(dms_to_decimal(0.0, 0.0, 0.0, true), 0.0);
+    }
+
+    #[test]
+    fn test_extract_gps_non_photo_file() -> io::Result<()> {
+        let mut temp_file = NamedTempFile::new()?;
+        temp_file.write_all(b"not a jpeg at all")?;
+        temp_file.flush()?;
+
+        assert!(extract_gps(temp_file.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_extract_gps_missing_file() {
+        assert!(extract_gps("/nonexistent/photo.jpg").is_none());
+    }
+
+    #[test]
+    fn test_extract_exif_quick_non_photo() -> io::Result<()> {
+        let mut temp_file = NamedTempFile::new()?;
+        temp_file.write_all(b"plain text, no exif")?;
+        temp_file.flush()?;
+
+        let quick = extract_exif_quick(temp_file.path(), true);
+        assert!(quick.date.is_none());
+        assert!(quick.gps.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_extract_exif_quick_missing_file() {
+        let quick = extract_exif_quick("/nonexistent/photo.jpg", true);
+        assert!(quick.date.is_none());
+        assert!(quick.gps.is_none());
     }
 
     #[test]

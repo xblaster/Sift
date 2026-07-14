@@ -3,16 +3,58 @@
 //! This module handles the high-level coordination of the photo organization pipeline,
 //! including index loading, file discovery, analysis, clustering, and file operations.
 
-use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Instant, UNIX_EPOCH};
 use chrono::NaiveDate;
 use rayon::prelude::*;
 
-use crate::hash;
+use crate::clustering::{self, GeoPoint};
+use crate::geonames;
 use crate::index::Index;
 use crate::metadata;
+use crate::network_io;
 use crate::organization;
+
+/// Maximum distance (km) between points in the same geographic cluster.
+const CLUSTER_EPS_KM: f64 = 1.0;
+/// Minimum number of photos to form a geographic cluster.
+const CLUSTER_MIN_POINTS: usize = 3;
+
+/// Renders an in-place progress bar on stderr (carriage-return based).
+///
+/// Prints a bar like `[=========>          ] 45% (3612/8025) 87.3/s ~51s left`
+/// that overwrites itself on each call. Emits a final newline when done == total.
+/// Safe to call from parallel workers: each call writes one complete line.
+fn print_progress_bar(label: &str, done: usize, total: usize, start: &Instant) {
+    use std::io::Write;
+    const BAR_WIDTH: usize = 30;
+
+    let total = total.max(1);
+    let filled = (done * BAR_WIDTH / total).min(BAR_WIDTH);
+    let arrow = if filled < BAR_WIDTH { ">" } else { "" };
+    let elapsed = start.elapsed().as_secs_f64();
+    let rate = done as f64 / elapsed.max(0.001);
+    let remaining = (total.saturating_sub(done)) as f64 / rate.max(0.001);
+
+    eprint!(
+        "\r  {} [{}{}{}] {}% ({}/{}) {:.1}/s ~{:.0}s left    ",
+        label,
+        "=".repeat(filled),
+        arrow,
+        " ".repeat(BAR_WIDTH.saturating_sub(filled + arrow.len())),
+        done * 100 / total,
+        done,
+        total,
+        rate,
+        remaining,
+    );
+    if done >= total {
+        eprintln!();
+    }
+    let _ = io::stderr().flush();
+}
 
 /// Context for an organize operation.
 ///
@@ -27,6 +69,7 @@ use crate::organization;
 /// * `with_clustering` - Whether to enable geographic clustering (optional)
 /// * `jobs` - Number of parallel workers (None = auto-detect CPU count)
 /// * `index_path` - Path to load/save index file (None = use default `.sift_index.bin`)
+/// * `dry_run` - Preview mode: no files copied, no index written
 ///
 /// # Examples
 ///
@@ -39,6 +82,7 @@ use crate::organization;
 ///     false,
 ///     Some(4),
 ///     None,
+///     false,
 /// );
 /// ```
 #[derive(Debug, Clone)]
@@ -53,6 +97,8 @@ pub struct OrganizeContext {
     pub jobs: Option<usize>,
     /// Path to load/save index file (None = use default)
     pub index_path: Option<PathBuf>,
+    /// Preview mode: analyze and report but never copy files or write the index
+    pub dry_run: bool,
 }
 
 impl OrganizeContext {
@@ -65,6 +111,7 @@ impl OrganizeContext {
     /// * `with_clustering` - Enable geographic clustering
     /// * `jobs` - Number of parallel workers (None for auto-detect)
     /// * `index_path` - Custom index path (None for default `.sift_index.bin`)
+    /// * `dry_run` - Preview mode: no files copied, no index written
     ///
     /// # Returns
     ///
@@ -75,6 +122,7 @@ impl OrganizeContext {
         with_clustering: bool,
         jobs: Option<usize>,
         index_path: Option<PathBuf>,
+        dry_run: bool,
     ) -> Self {
         OrganizeContext {
             source,
@@ -82,6 +130,7 @@ impl OrganizeContext {
             with_clustering,
             jobs,
             index_path,
+            dry_run,
         }
     }
 
@@ -109,19 +158,35 @@ impl OrganizeContext {
 /// # Fields
 ///
 /// * `path` - Original path to the file
-/// * `hash` - Blake3 hash of the file contents (hex string)
 /// * `date` - Extracted date from file metadata (for chronological organization)
 /// * `location` - GPS coordinates (latitude, longitude) if available (for clustering)
+/// * `size` / `mtime_secs` - Filesystem fingerprint, stamped into the index
+///   after organization so later runs skip the file without reading it
+///
+/// The optimistic pipeline computes no content hash here: hashing only
+/// happens on a destination name collision, inside the organization module.
 #[derive(Debug, Clone)]
 pub struct FileRecord {
     /// Original file path
     pub path: PathBuf,
-    /// Blake3 hash of the file
-    pub hash: String,
     /// Extracted date from metadata
     pub date: Option<NaiveDate>,
     /// GPS coordinates if available (lat, lon)
     pub location: Option<(f64, f64)>,
+    /// File size in bytes
+    pub size: u64,
+    /// Modification time as seconds since the Unix epoch
+    pub mtime_secs: i64,
+}
+
+/// Outcome of analyzing one source file.
+enum AnalyzeOutcome {
+    /// New or modified file to organize
+    Record(FileRecord),
+    /// Unchanged since a previous run (stamp hit): skipped without reading
+    Unchanged,
+    /// Could not be analyzed
+    Failed(String),
 }
 
 /// Statistics for an organize operation.
@@ -133,17 +198,20 @@ pub struct FileRecord {
 /// # Fields
 ///
 /// * `files_scanned` - Total unique files discovered in source
-/// * `files_analyzed` - Files successfully hashed and analyzed
-/// * `files_skipped_duplicates` - Files skipped because already in index
-/// * `files_organized` - Files successfully copied to destination
+/// * `files_analyzed` - Files analyzed (new or modified since last run)
+/// * `files_skipped_unchanged` - Files skipped via index stamp, without any read
+/// * `files_skipped_duplicates` - Files whose identical copy already existed at destination
+/// * `files_organized` - Files actually copied to destination
 /// * `files_failed` - Files that encountered errors during organization
 #[derive(Debug, Default, Clone)]
 pub struct OrganizeStats {
     /// Total files discovered
     pub files_scanned: usize,
-    /// Files successfully hashed and analyzed
+    /// Files analyzed (new or modified since last run)
     pub files_analyzed: usize,
-    /// Files skipped as duplicates
+    /// Files skipped without reading (unchanged since a previous run)
+    pub files_skipped_unchanged: usize,
+    /// Files skipped because an identical copy already exists at destination
     pub files_skipped_duplicates: usize,
     /// Files successfully organized
     pub files_organized: usize,
@@ -191,6 +259,7 @@ impl Orchestrator {
     ///     false,
     ///     None,
     ///     None,
+    ///     false,
     /// );
     /// let orchestrator = Orchestrator::new(ctx);
     /// // Can now call orchestrator.run()
@@ -208,20 +277,28 @@ impl Orchestrator {
     /// Stages:
     /// 1. Load index from destination
     /// 2. Scan source directory for photo files
-    /// 3. Analyze files: hash and extract metadata
-    /// 4. Deduplicate against index
-    /// 5. Optionally cluster by location
-    /// 6. Organize into destination folder structure
-    /// 7. Save updated index
+    /// 3. Analyze files: stat + quick EXIF (header only); unchanged files
+    ///    are skipped via index stamps without any read
+    /// 4. Optionally cluster by location
+    /// 5. Organize into destination folder structure (optimistic dedup:
+    ///    content is hashed only on a destination name collision)
+    /// 6. Save updated index
     pub fn run(&mut self) -> io::Result<OrganizeStats> {
         eprintln!("Starting photo organization...");
         eprintln!("Source: {:?}", self.context.source);
         eprintln!("Destination: {:?}", self.context.destination);
+        if self.context.dry_run {
+            eprintln!("[DRY RUN] No files will be copied and the index will not be saved");
+        }
 
         // Stage 1: Load index
         eprintln!("Loading index...");
         let mut index = self.load_index()?;
-        eprintln!("Index loaded: {} entries", index.len());
+        eprintln!(
+            "Index loaded: {} known files, {} legacy entries",
+            index.stamps_len(),
+            index.len()
+        );
 
         // Stage 2: Scan source
         eprintln!("Scanning source directory...");
@@ -234,60 +311,111 @@ impl Orchestrator {
             return Ok(self.stats.clone());
         }
 
-        // Stage 3: Analyze files
-        eprintln!("Analyzing files...");
-        let records = self.analyze_files(&files)?;
-        self.stats.files_analyzed = records.len();
-        eprintln!("Analyzed {} files", records.len());
-
-        // Stage 4: Deduplicate
-        eprintln!("Deduplicating...");
-        let unique_records: Vec<_> = records
-            .into_iter()
-            .filter(|record| {
-                if index.contains_hash(&record.hash) {
-                    eprintln!("Skipping duplicate: {:?}", record.path);
-                    self.stats.files_skipped_duplicates += 1;
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect();
-
+        // Stage 3: Analyze files (on a dedicated pool when --jobs is given,
+        // to cap concurrent reads against the network share). Only metadata
+        // and EXIF headers are read; unchanged files are skipped entirely.
         eprintln!(
-            "After dedup: {} unique files",
-            unique_records.len()
+            "Analyzing {} files (stat + EXIF header{})...",
+            files.len(),
+            if self.context.with_clustering { " + GPS" } else { "" },
+        );
+        let analyze_start = Instant::now();
+        let (records, analyze_errors, skipped_unchanged) = match self.context.jobs {
+            Some(n) => {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build()
+                    .map_err(io::Error::other)?;
+                pool.install(|| self.analyze_files(&files, &index))
+            }
+            None => self.analyze_files(&files, &index),
+        };
+        self.stats.files_analyzed = records.len();
+        self.stats.files_skipped_unchanged = skipped_unchanged;
+        self.stats.files_failed += analyze_errors.len();
+        self.errors.extend(analyze_errors);
+        eprintln!(
+            "Analyzed {} new/modified files in {:.1}s ({} unchanged, skipped without reading)",
+            records.len(),
+            analyze_start.elapsed().as_secs_f64(),
+            skipped_unchanged,
         );
 
-        // Stage 5: Organize files
-        eprintln!("Organizing files...");
-        for record in unique_records {
-            match self.organize_file(&record) {
-                Ok(_) => {
-                    self.stats.files_organized += 1;
-                    // Add to index
-                    index.add_entry(record.hash, record.path.to_string_lossy().to_string());
+        // Stage 4: Assign geographic cluster locations
+        let locations = self.assign_locations(&records);
+
+        // Stage 5: Organize files. Optimistic dedup: no upfront hashing;
+        // content is compared only when a name collision occurs at the
+        // destination (handled inside the organization module).
+        let to_organize = records.len();
+        eprintln!("Organizing {} files...", to_organize);
+        let organize_start = Instant::now();
+        let progress_step = (to_organize.max(1) / 50).clamp(1, 500);
+
+        for (i, (record, location)) in records.into_iter().zip(locations).enumerate() {
+            if self.context.dry_run {
+                eprintln!("[DRY RUN] Would organize {:?}", record.path);
+                self.stats.files_organized += 1;
+            } else {
+                match self.organize_file(&record, location.as_deref()) {
+                    Ok((_, copied)) => {
+                        if copied {
+                            self.stats.files_organized += 1;
+                        } else {
+                            // Identical copy already present at destination
+                            self.stats.files_skipped_duplicates += 1;
+                        }
+                        // Stamp so later runs skip this file without reading it
+                        index.add_stamp(
+                            record.path.to_string_lossy().to_string(),
+                            record.size,
+                            record.mtime_secs,
+                        );
+                    }
+                    Err(e) => {
+                        let err_msg = format!("Failed to organize {:?}: {}", record.path, e);
+                        eprintln!("{}", err_msg);
+                        self.errors.push(err_msg);
+                        self.stats.files_failed += 1;
+                    }
                 }
-                Err(e) => {
-                    let err_msg = format!("Failed to organize {:?}: {}", record.path, e);
-                    eprintln!("{}", err_msg);
-                    self.errors.push(err_msg);
-                    self.stats.files_failed += 1;
-                }
+            }
+
+            let done = i + 1;
+            if done.is_multiple_of(progress_step) || done == to_organize {
+                print_progress_bar("Organizing", done, to_organize, &organize_start);
             }
         }
 
         // Stage 6: Save index
-        eprintln!("Saving index...");
-        let index_path = self.context.get_index_path();
-        index.save_to_file(&index_path)?;
-        eprintln!("Index saved to {:?}", index_path);
+        if self.context.dry_run {
+            eprintln!("[DRY RUN] Index not saved");
+        } else {
+            eprintln!("Saving index...");
+            let index_path = self.context.get_index_path();
+            index.save_to_file(&index_path)?;
+            eprintln!("Index saved to {:?}", index_path);
+        }
 
         eprintln!("\nOrganization complete!");
-        eprintln!("Files organized: {}", self.stats.files_organized);
-        eprintln!("Duplicates skipped: {}", self.stats.files_skipped_duplicates);
+        eprintln!("Files organized (copied): {}", self.stats.files_organized);
+        eprintln!(
+            "Skipped - unchanged since last run: {}",
+            self.stats.files_skipped_unchanged
+        );
+        eprintln!(
+            "Skipped - identical copy already at destination: {}",
+            self.stats.files_skipped_duplicates
+        );
         eprintln!("Failed: {}", self.stats.files_failed);
+
+        let retried = crate::network_io::retried_operations_count();
+        if retried > 0 {
+            eprintln!(
+                "Network note: {} reads needed retries (normal on SMB/OneDrive on-demand files)",
+                retried
+            );
+        }
 
         if !self.errors.is_empty() {
             eprintln!("\nErrors encountered:");
@@ -300,46 +428,63 @@ impl Orchestrator {
     }
 
     /// Loads the index from the destination directory.
+    ///
+    /// A corrupt or unreadable index is not fatal: the run proceeds with an
+    /// empty index. Files are then re-analyzed, but the destination collision
+    /// check still prevents duplicate copies.
     fn load_index(&self) -> io::Result<Index> {
         let index_path = self.context.get_index_path();
         if index_path.exists() {
-            Index::load_from_file(&index_path)
+            match Index::load_from_file(&index_path) {
+                Ok(index) => Ok(index),
+                Err(e) => {
+                    eprintln!("Warning: index unreadable ({}), rebuilding from scratch", e);
+                    Ok(Index::new())
+                }
+            }
         } else {
             Ok(Index::new())
         }
     }
 
-    /// Scans the source directory for photo files.
+    /// Recursively scans the source directory for photo files.
+    ///
+    /// Uses `walkdir` to traverse the full directory tree, which is the common
+    /// layout on network shares (e.g. `\\nas\photos\2023\...`). Unreadable
+    /// entries (permissions, transient network errors) are reported as warnings
+    /// and skipped rather than aborting the whole scan.
+    ///
+    /// If the destination directory lives inside the source tree, it is
+    /// excluded so already-organized photos are not rescanned.
     ///
     /// # Symlink Behavior
     ///
-    /// The scanner follows symbolic links when encountered. If a symlink points to:
-    /// - **A file**: The file is checked for photo extensions and included if matched
-    /// - **A directory**: The directory contents are NOT recursively traversed (non-recursive scan)
-    ///
-    /// This behavior allows organizing photos from symlinked files while preventing
-    /// infinite loops from circular symlink references. For recursive scanning including
-    /// symlinked directories, use a dedicated recursive walker (planned for future).
-    ///
-    /// # Note on Recursion
-    ///
-    /// The current implementation only scans the immediate source directory (non-recursive).
-    /// To organize photos from nested directories, the source path should point to a
-    /// directory containing all photos, or use a glob pattern in future versions.
+    /// Symbolic links are not followed, which prevents infinite loops from
+    /// circular symlink references on network shares.
     fn scan_source(&self) -> io::Result<Vec<PathBuf>> {
         let mut files = Vec::new();
         let photo_extensions = ["jpg", "jpeg", "png", "tiff", "raw", "heic"];
+        let destination = self.context.destination.as_path();
 
-        for entry in fs::read_dir(&self.context.source)? {
-            let entry = entry?;
+        for entry in walkdir::WalkDir::new(&self.context.source) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    eprintln!("Warning: skipping unreadable entry: {}", e);
+                    continue;
+                }
+            };
+
             let path = entry.path();
+            if path.starts_with(destination) {
+                continue;
+            }
 
-            // Follow symlinks: is_file() returns true for symlinks pointing to files
-            if path.is_file()
+            if entry.file_type().is_file()
                 && let Some(ext) = path.extension() {
                     let ext_lower = ext.to_string_lossy().to_lowercase();
                     if photo_extensions.contains(&ext_lower.as_str()) {
-                        files.push(path);
+                        files.push(path.to_path_buf());
                     }
                 }
         }
@@ -347,36 +492,164 @@ impl Orchestrator {
         Ok(files)
     }
 
-    /// Analyzes files: computes hashes and extracts metadata.
-    fn analyze_files(&self, files: &[PathBuf]) -> io::Result<Vec<FileRecord>> {
-        let records: Vec<FileRecord> = files
-            .par_iter()
-            .filter_map(|path| {
-                match hash::hash_file(path) {
-                    Ok(blake3_hash) => {
-                        let hash_str = blake3_hash.to_hex().to_string();
-                        let date = metadata::extract_date_with_fallback(path);
+    /// Analyzes files: stat, stamp check, and quick EXIF extraction.
+    ///
+    /// This is the optimistic fast path: no file content is hashed here.
+    /// Per file, the cost is one `stat` call, plus one EXIF header read for
+    /// new or modified files. Files whose size and mtime match their index
+    /// stamp are skipped without any read at all.
+    ///
+    /// # Returns
+    ///
+    /// A tuple of (records to organize, error messages, unchanged-skip count).
+    fn analyze_files(&self, files: &[PathBuf], index: &Index) -> (Vec<FileRecord>, Vec<String>, usize) {
+        let total = files.len();
+        let progress = AtomicUsize::new(0);
+        // Print at most every `step` files so huge runs stay readable
+        let step = (total / 50).clamp(1, 500);
+        let start = Instant::now();
 
-                        Some(FileRecord {
-                            path: path.clone(),
-                            hash: hash_str,
-                            date,
-                            location: None, // TODO: Extract from EXIF GPS
-                        })
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to hash {:?}: {}", path, e);
-                        None
-                    }
+        let results: Vec<AnalyzeOutcome> = files
+            .par_iter()
+            .map(|path| {
+                let outcome = self.analyze_one(path, index);
+
+                let done = progress.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(step) || done == total {
+                    print_progress_bar("Analyzing ", done, total, &start);
                 }
+
+                outcome
             })
             .collect();
 
-        Ok(records)
+        let mut records = Vec::new();
+        let mut errors = Vec::new();
+        let mut skipped_unchanged = 0;
+        for outcome in results {
+            match outcome {
+                AnalyzeOutcome::Record(record) => records.push(record),
+                AnalyzeOutcome::Unchanged => skipped_unchanged += 1,
+                AnalyzeOutcome::Failed(e) => errors.push(e),
+            }
+        }
+        (records, errors, skipped_unchanged)
+    }
+
+    /// Analyzes a single source file.
+    fn analyze_one(&self, path: &PathBuf, index: &Index) -> AnalyzeOutcome {
+        // One stat call, with retry for flaky network shares
+        let file_meta = match network_io::retry_with_backoff(|| std::fs::metadata(path)) {
+            Ok(meta) => meta,
+            Err(e) => {
+                let err_msg = format!("Failed to stat {:?}: {}", path, e);
+                eprintln!("{}", err_msg);
+                return AnalyzeOutcome::Failed(err_msg);
+            }
+        };
+
+        let size = file_meta.len();
+        let modified = file_meta.modified().ok();
+        let mtime_secs = modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        // Stamp hit: same path, size and mtime as a previous run -> no read
+        let path_key = path.to_string_lossy();
+        if index.is_unchanged(&path_key, size, mtime_secs) {
+            return AnalyzeOutcome::Unchanged;
+        }
+
+        // Single EXIF parse for date + GPS (header read only)
+        let quick = metadata::extract_exif_quick(path, self.context.with_clustering);
+        let date = quick
+            .date
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|f| f.to_str())
+                    .and_then(metadata::extract_date_from_filename)
+            })
+            // Reuse the mtime from the stat above: no extra filesystem call
+            .or_else(|| {
+                modified.map(|t| {
+                    chrono::DateTime::<chrono::Local>::from(t)
+                        .naive_local()
+                        .date()
+                })
+            });
+
+        AnalyzeOutcome::Record(FileRecord {
+            path: path.clone(),
+            date,
+            location: quick.gps,
+            size,
+            mtime_secs,
+        })
+    }
+
+    /// Assigns a cluster location name to each record when clustering is enabled.
+    ///
+    /// Runs DBSCAN over the records that have GPS coordinates, then reverse
+    /// geocodes each cluster's centroid against the embedded GeoNames database.
+    /// Records without GPS data or outside any cluster get `None` and fall back
+    /// to plain chronological organization.
+    fn assign_locations(&self, records: &[FileRecord]) -> Vec<Option<String>> {
+        let mut locations = vec![None; records.len()];
+        if !self.context.with_clustering {
+            return locations;
+        }
+
+        // GeoPoint.id stores the index into `records`
+        let points: Vec<GeoPoint> = records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, record)| {
+                record.location.map(|(lat, lon)| GeoPoint {
+                    id: i,
+                    latitude: lat,
+                    longitude: lon,
+                })
+            })
+            .collect();
+
+        if points.is_empty() {
+            eprintln!("Clustering enabled but no photos have GPS coordinates");
+            return locations;
+        }
+
+        eprintln!("Clustering {} photos with GPS coordinates...", points.len());
+        let clusters = clustering::dbscan(&points, CLUSTER_EPS_KM, CLUSTER_MIN_POINTS);
+        let geonames_db = geonames::load_geonames();
+
+        for (cluster_id, member_indices) in clusters {
+            // Reverse geocode the cluster centroid
+            let (lat_sum, lon_sum) = member_indices.iter().fold((0.0, 0.0), |acc, &i| {
+                (acc.0 + points[i].latitude, acc.1 + points[i].longitude)
+            });
+            let count = member_indices.len() as f64;
+            let centroid = GeoPoint {
+                id: 0,
+                latitude: lat_sum / count,
+                longitude: lon_sum / count,
+            };
+
+            if let Some(name) = clustering::find_closest_location(&centroid, &geonames_db) {
+                eprintln!("Cluster {}: {} ({} photos)", cluster_id, name, member_indices.len());
+                for &point_index in &member_indices {
+                    locations[points[point_index].id] = Some(name.clone());
+                }
+            }
+        }
+
+        locations
     }
 
     /// Organizes a single file to its destination.
-    fn organize_file(&self, record: &FileRecord) -> io::Result<PathBuf> {
+    ///
+    /// Files with a cluster location go to `YYYY/MM/DD/<location>/`, the rest
+    /// to `YYYY/MM/DD/`.
+    fn organize_file(&self, record: &FileRecord, location: Option<&str>) -> io::Result<(PathBuf, bool)> {
         let date = record.date.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -384,7 +657,19 @@ impl Orchestrator {
             )
         })?;
 
-        organization::organize_by_date(&record.path, &self.context.destination, date)
+        match location {
+            Some(location_name) => organization::organize_by_date_and_location(
+                record.path.as_path(),
+                self.context.destination.as_path(),
+                date,
+                location_name,
+            ),
+            None => organization::organize_by_date(
+                record.path.as_path(),
+                self.context.destination.as_path(),
+                date,
+            ),
+        }
     }
 }
 
@@ -403,12 +688,14 @@ mod tests {
             false,
             Some(4),
             None,
+            false,
         );
 
         assert_eq!(ctx.source, PathBuf::from("/source"));
         assert_eq!(ctx.destination, PathBuf::from("/dest"));
         assert!(!ctx.with_clustering);
         assert_eq!(ctx.jobs, Some(4));
+        assert!(!ctx.dry_run);
     }
 
     #[test]
@@ -419,6 +706,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         );
 
         let index_path = ctx.get_index_path();
@@ -434,6 +722,7 @@ mod tests {
             false,
             None,
             Some(custom_path.clone()),
+            false,
         );
 
         let index_path = ctx.get_index_path();
@@ -452,13 +741,15 @@ mod tests {
     fn test_file_record_creation() {
         let record = FileRecord {
             path: PathBuf::from("/source/photo.jpg"),
-            hash: "abc123def456".to_string(),
             date: None,
             location: None,
+            size: 1024,
+            mtime_secs: 1700000000,
         };
 
         assert_eq!(record.path, PathBuf::from("/source/photo.jpg"));
-        assert_eq!(record.hash, "abc123def456");
+        assert_eq!(record.size, 1024);
+        assert_eq!(record.mtime_secs, 1700000000);
         assert!(record.date.is_none());
         assert!(record.location.is_none());
     }
@@ -470,9 +761,10 @@ mod tests {
         let date = NaiveDate::from_ymd_opt(2024, 2, 11);
         let record = FileRecord {
             path: PathBuf::from("/source/photo.jpg"),
-            hash: "abc123".to_string(),
             date,
             location: None,
+            size: 0,
+            mtime_secs: 0,
         };
 
         assert!(record.date.is_some());
@@ -483,9 +775,10 @@ mod tests {
     fn test_file_record_with_location() {
         let record = FileRecord {
             path: PathBuf::from("/source/photo.jpg"),
-            hash: "abc123".to_string(),
             date: None,
             location: Some((37.7749, -122.4194)), // San Francisco
+            size: 0,
+            mtime_secs: 0,
         };
 
         assert!(record.location.is_some());
@@ -505,6 +798,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         );
 
         let orchestrator = Orchestrator::new(ctx);
@@ -531,6 +825,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         );
 
         let orchestrator = Orchestrator::new(ctx);
@@ -548,6 +843,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         );
 
         let orchestrator = Orchestrator::new(ctx.clone());
@@ -565,6 +861,7 @@ mod tests {
             true,
             Some(8),
             Some(PathBuf::from("/custom/index.bin")),
+            true,
         );
 
         let cloned = ctx.clone();
@@ -574,6 +871,7 @@ mod tests {
         assert_eq!(ctx.with_clustering, cloned.with_clustering);
         assert_eq!(ctx.jobs, cloned.jobs);
         assert_eq!(ctx.index_path, cloned.index_path);
+        assert_eq!(ctx.dry_run, cloned.dry_run);
     }
 
     #[test]
@@ -595,6 +893,7 @@ mod tests {
         let stats = OrganizeStats {
             files_scanned: 50,
             files_analyzed: 48,
+            files_skipped_unchanged: 0,
             files_skipped_duplicates: 2,
             files_organized: 46,
             files_failed: 2,
@@ -603,5 +902,308 @@ mod tests {
         let cloned = stats.clone();
         assert_eq!(stats.files_scanned, cloned.files_scanned);
         assert_eq!(stats.files_organized, cloned.files_organized);
+    }
+
+    fn make_ctx(source: &TempDir, dest: &TempDir, dry_run: bool) -> OrganizeContext {
+        OrganizeContext::new(
+            source.path().to_path_buf(),
+            dest.path().to_path_buf(),
+            false,
+            None,
+            None,
+            dry_run,
+        )
+    }
+
+    #[test]
+    fn test_scan_source_recursive() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dest = TempDir::new()?;
+
+        // Nested layout, typical of a network share
+        let nested = temp.path().join("2023").join("vacances");
+        fs::create_dir_all(&nested)?;
+        fs::write(temp.path().join("root.jpg"), "test")?;
+        fs::write(temp.path().join("2023").join("mid.png"), "test")?;
+        fs::write(nested.join("deep.jpeg"), "test")?;
+        fs::write(nested.join("notes.txt"), "test")?; // Should be ignored
+
+        let orchestrator = Orchestrator::new(make_ctx(&temp, &dest, false));
+        let files = orchestrator.scan_source()?;
+
+        assert_eq!(files.len(), 3, "Should find photos at every depth");
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_source_excludes_destination_inside_source() -> io::Result<()> {
+        let temp = TempDir::new()?;
+
+        // Destination nested inside source
+        let dest_path = temp.path().join("organized");
+        fs::create_dir_all(dest_path.join("2023").join("01").join("01"))?;
+        fs::write(temp.path().join("new.jpg"), "fresh photo")?;
+        fs::write(
+            dest_path.join("2023").join("01").join("01").join("old.jpg"),
+            "already organized",
+        )?;
+
+        let ctx = OrganizeContext::new(
+            temp.path().to_path_buf(),
+            dest_path,
+            false,
+            None,
+            None,
+            false,
+        );
+        let orchestrator = Orchestrator::new(ctx);
+        let files = orchestrator.scan_source()?;
+
+        assert_eq!(files.len(), 1, "Photos already in destination must be skipped");
+        assert!(files[0].ends_with("new.jpg"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_organizes_by_filename_date() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dest = TempDir::new()?;
+
+        fs::write(temp.path().join("IMG_20230615_001.jpg"), "photo A")?;
+        fs::write(temp.path().join("IMG_20240102_002.jpg"), "photo B")?;
+
+        let mut orchestrator = Orchestrator::new(make_ctx(&temp, &dest, false));
+        let stats = orchestrator.run()?;
+
+        assert_eq!(stats.files_scanned, 2);
+        assert_eq!(stats.files_organized, 2);
+        assert_eq!(stats.files_failed, 0);
+        assert!(dest.path().join("2023/06/15/IMG_20230615_001.jpg").exists());
+        assert!(dest.path().join("2024/01/02/IMG_20240102_002.jpg").exists());
+        assert!(dest.path().join(".sift_index.bin").exists(), "Index must be saved");
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_dry_run_copies_nothing() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dest = TempDir::new()?;
+
+        fs::write(temp.path().join("IMG_20230615_001.jpg"), "photo A")?;
+
+        let mut orchestrator = Orchestrator::new(make_ctx(&temp, &dest, true));
+        let stats = orchestrator.run()?;
+
+        assert_eq!(stats.files_organized, 1, "Dry run still reports what it would do");
+        let dest_entries = fs::read_dir(dest.path())?.count();
+        assert_eq!(dest_entries, 0, "Dry run must not copy files nor save the index");
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_skips_same_name_duplicates() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dest = TempDir::new()?;
+
+        // Same file name in two subdirectories, identical content:
+        // both target the same destination slot, second is detected
+        // as an identical copy (optimistic dedup on name collision)
+        let sub_a = temp.path().join("a");
+        let sub_b = temp.path().join("b");
+        fs::create_dir_all(&sub_a)?;
+        fs::create_dir_all(&sub_b)?;
+        fs::write(sub_a.join("IMG_20230615_x.jpg"), "same bytes")?;
+        fs::write(sub_b.join("IMG_20230615_x.jpg"), "same bytes")?;
+
+        let mut orchestrator = Orchestrator::new(make_ctx(&temp, &dest, false));
+        let stats = orchestrator.run()?;
+
+        assert_eq!(stats.files_organized, 1, "Identical content must be copied once");
+        assert_eq!(stats.files_skipped_duplicates, 1, "Second copy detected on name collision");
+        let day_dir = dest.path().join("2023/06/15");
+        assert_eq!(fs::read_dir(&day_dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_is_idempotent_across_runs() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dest = TempDir::new()?;
+
+        fs::write(temp.path().join("IMG_20230615_001.jpg"), "photo A")?;
+
+        let mut first = Orchestrator::new(make_ctx(&temp, &dest, false));
+        let stats_1 = first.run()?;
+        assert_eq!(stats_1.files_organized, 1);
+
+        let mut second = Orchestrator::new(make_ctx(&temp, &dest, false));
+        let stats_2 = second.run()?;
+        assert_eq!(stats_2.files_organized, 0, "Second run must skip via index stamps");
+        assert_eq!(
+            stats_2.files_skipped_unchanged, 1,
+            "Unchanged file must be skipped without reading"
+        );
+        assert_eq!(stats_2.files_analyzed, 0, "Nothing new to analyze");
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_reprocesses_modified_file() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dest = TempDir::new()?;
+
+        let source_file = temp.path().join("IMG_20230615_001.jpg");
+        fs::write(&source_file, "photo A")?;
+
+        let mut first = Orchestrator::new(make_ctx(&temp, &dest, false));
+        first.run()?;
+
+        // Modify the source file (different size -> stamp mismatch)
+        fs::write(&source_file, "photo A but modified with more bytes")?;
+
+        let mut second = Orchestrator::new(make_ctx(&temp, &dest, false));
+        let stats_2 = second.run()?;
+
+        assert_eq!(stats_2.files_skipped_unchanged, 0, "Modified file must not be skipped");
+        assert_eq!(stats_2.files_analyzed, 1, "Modified file must be re-analyzed");
+        // New content, same name -> collision resolved with a numbered suffix
+        assert_eq!(stats_2.files_organized, 1);
+        assert!(dest.path().join("2023/06/15/IMG_20230615_001_1.jpg").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_rebuilds_after_index_loss() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dest = TempDir::new()?;
+
+        fs::write(temp.path().join("IMG_20230615_001.jpg"), "photo A")?;
+
+        let mut first = Orchestrator::new(make_ctx(&temp, &dest, false));
+        first.run()?;
+
+        // Simulate index loss (deleted or corrupted on the share)
+        fs::remove_file(dest.path().join(".sift_index.bin"))?;
+
+        let mut second = Orchestrator::new(make_ctx(&temp, &dest, false));
+        let stats_2 = second.run()?;
+
+        // Without stamps, the file is re-analyzed, but the destination
+        // collision check detects the identical copy: no duplicate created
+        assert_eq!(stats_2.files_organized, 0);
+        assert_eq!(stats_2.files_skipped_duplicates, 1, "Identical copy detected at destination");
+        let day_dir = dest.path().join("2023/06/15");
+        assert_eq!(fs::read_dir(&day_dir)?.count(), 1, "No duplicate copy created");
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_with_jobs_limit() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dest = TempDir::new()?;
+
+        fs::write(temp.path().join("IMG_20230615_001.jpg"), "photo A")?;
+        fs::write(temp.path().join("IMG_20230616_002.jpg"), "photo B")?;
+
+        let ctx = OrganizeContext::new(
+            temp.path().to_path_buf(),
+            dest.path().to_path_buf(),
+            false,
+            Some(1),
+            None,
+            false,
+        );
+        let mut orchestrator = Orchestrator::new(ctx);
+        let stats = orchestrator.run()?;
+
+        assert_eq!(stats.files_organized, 2, "Pipeline must work with a 1-thread pool");
+        Ok(())
+    }
+
+    #[test]
+    fn test_assign_locations_disabled() {
+        let temp = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+        let orchestrator = Orchestrator::new(make_ctx(&temp, &dest, false));
+
+        let records = vec![FileRecord {
+            path: PathBuf::from("/photo.jpg"),
+            date: None,
+            location: Some((48.85, 2.35)),
+            size: 0,
+            mtime_secs: 0,
+        }];
+
+        let locations = orchestrator.assign_locations(&records);
+        assert_eq!(locations, vec![None], "Clustering disabled: no locations assigned");
+    }
+
+    #[test]
+    fn test_assign_locations_no_gps() {
+        let temp = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+        let ctx = OrganizeContext::new(
+            temp.path().to_path_buf(),
+            dest.path().to_path_buf(),
+            true, // clustering enabled
+            None,
+            None,
+            false,
+        );
+        let orchestrator = Orchestrator::new(ctx);
+
+        let records = vec![FileRecord {
+            path: PathBuf::from("/photo.jpg"),
+            date: None,
+            location: None,
+            size: 0,
+            mtime_secs: 0,
+        }];
+
+        let locations = orchestrator.assign_locations(&records);
+        assert_eq!(locations, vec![None], "No GPS data: no locations assigned");
+    }
+
+    #[test]
+    fn test_analyze_files_reports_failures() {
+        let temp = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+        let orchestrator = Orchestrator::new(make_ctx(&temp, &dest, false));
+
+        let existing = temp.path().join("ok.jpg");
+        fs::write(&existing, "content").unwrap();
+        let missing = temp.path().join("missing.jpg");
+
+        let index = Index::new();
+        let (records, errors, skipped) = orchestrator.analyze_files(&[existing, missing], &index);
+        assert_eq!(records.len(), 1, "Readable file must be analyzed");
+        assert_eq!(errors.len(), 1, "Missing file must be counted as a failure");
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn test_analyze_files_skips_stamped_unchanged() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dest = TempDir::new()?;
+        let orchestrator = Orchestrator::new(make_ctx(&temp, &dest, false));
+
+        let file = temp.path().join("photo.jpg");
+        fs::write(&file, "content")?;
+
+        let meta = fs::metadata(&file)?;
+        let mtime_secs = meta
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let mut index = Index::new();
+        index.add_stamp(file.to_string_lossy().to_string(), meta.len(), mtime_secs);
+
+        let (records, errors, skipped) = orchestrator.analyze_files(&[file], &index);
+        assert_eq!(records.len(), 0, "Stamped unchanged file must not be analyzed");
+        assert_eq!(errors.len(), 0);
+        assert_eq!(skipped, 1);
+        Ok(())
     }
 }

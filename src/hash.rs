@@ -72,6 +72,24 @@ pub fn hash_file<P: AsRef<Path>>(path: P) -> io::Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
+/// Computes the Blake3 hash of a file, retrying on transient network errors.
+///
+/// Wraps [`hash_file`] with the exponential backoff retry logic from
+/// [`crate::network_io`], making it resilient to temporary SMB/NFS failures.
+/// This is the variant used by the organize pipeline.
+///
+/// # Arguments
+///
+/// * `path` - Path to the file to hash
+///
+/// # Returns
+///
+/// * `Ok(blake3::Hash)` - The Blake3 hash of the file contents
+/// * `Err(io::Error)` - If the file cannot be read after all retries
+pub fn hash_file_with_retries<P: AsRef<Path>>(path: P) -> io::Result<blake3::Hash> {
+    crate::network_io::retry_with_backoff(|| hash_file(&path))
+}
+
 /// Computes the Blake3 hash of a byte slice.
 ///
 /// # Arguments
@@ -123,9 +141,9 @@ pub fn hash_files_parallel<P: AsRef<Path>>(paths: Vec<P>) -> Vec<(String, blake3
         .collect::<Vec<_>>()
         .into_par_iter()
         .filter_map(|path| {
-            match hash_file(&path) {
+            match hash_file_with_retries(&path) {
                 Ok(hash) => Some((path, hash)),
-                Err(_) => None, // Skip files that can't be read
+                Err(_) => None, // Skip files that can't be read after retries
             }
         })
         .collect()
@@ -201,6 +219,27 @@ mod tests {
     fn test_hash_file_nonexistent() {
         let result = hash_file("/nonexistent/path/file.jpg");
         assert!(result.is_err(), "Should return error for nonexistent file");
+    }
+
+    #[test]
+    fn test_hash_file_with_retries() -> io::Result<()> {
+        let mut temp_file = NamedTempFile::new()?;
+        temp_file.write_all(b"Retry hash content")?;
+        temp_file.flush()?;
+
+        let hash_direct = hash_file(temp_file.path())?;
+        let hash_retried = hash_file_with_retries(temp_file.path())?;
+        assert_eq!(
+            hash_direct, hash_retried,
+            "Retry variant must produce the same hash"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_hash_file_with_retries_nonexistent() {
+        let result = hash_file_with_retries("/nonexistent/path/file.jpg");
+        assert!(result.is_err());
     }
 
     #[test]

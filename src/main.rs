@@ -76,10 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             index,
             dry_run,
         } => {
-            if dry_run {
-                eprintln!("[DRY RUN] No files will be copied or modified");
-            }
-            let ctx = OrganizeContext::new(source, destination, with_clustering, jobs, index);
+            let ctx = OrganizeContext::new(source, destination, with_clustering, jobs, index, dry_run);
             let mut orchestrator = Orchestrator::new(ctx);
             orchestrator.run()?;
         }
@@ -119,7 +116,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         Commands::Index { path, limit } => {
             match index::Index::load_from_file(&path) {
                 Ok(idx) => {
-                    println!("Index loaded from {:?}: {} entries", path, idx.len());
+                    println!(
+                        "Index loaded from {:?}: {} known files, {} legacy hash entries",
+                        path,
+                        idx.stamps_len(),
+                        idx.len()
+                    );
                     for (i, entry) in idx.entries().enumerate() {
                         if i >= limit {
                             break;
@@ -134,7 +136,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Commands::Cluster { source, details } => {
             eprintln!("Scanning for photos in {:?}...", source);
             let photo_extensions = ["jpg", "jpeg", "png", "tiff", "raw", "heic"];
-            let points = Vec::new();
+            let mut points = Vec::new();
             let mut paths = Vec::new();
 
             for entry in walkdir::WalkDir::new(&source).into_iter().filter_map(|e| e.ok()) {
@@ -142,13 +144,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let path = entry.path();
                     if let Some(ext) = path.extension() {
                         let ext_lower = ext.to_string_lossy().to_lowercase();
-                        if photo_extensions.contains(&ext_lower.as_str()) {
-                            // TODO: Actually extract GPS from EXIF
-                            // For now, this is a placeholder to show clustering works
-                            // if we had the coordinates.
-                            // In a real run, we'd use metadata::extract_gps(path)
-                            paths.push(path.to_path_buf());
-                        }
+                        if photo_extensions.contains(&ext_lower.as_str())
+                            && let Some((lat, lon)) = metadata::extract_exif_quick(path, true).gps {
+                                points.push(clustering::GeoPoint {
+                                    id: points.len(),
+                                    latitude: lat,
+                                    longitude: lon,
+                                });
+                                paths.push(path.to_path_buf());
+                            }
                     }
                 }
             }
@@ -188,35 +192,47 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             println!("Benchmarking performance on: {:?}", path);
             let test_file = path.join(".sift_benchmark.tmp");
-            let data = vec![0u8; size_mb * 1024 * 1024];
 
-            print!("Creating {} MB test file... ", size_mb);
-            std::io::stdout().flush()?;
-            std::fs::write(&test_file, &data)?;
-            println!("Done.");
+            // Non-zero pattern: an all-zeros file can be stored sparse or
+            // compressed by the filesystem, which skews the measurement
+            let data: Vec<u8> = (0..size_mb * 1024 * 1024)
+                .map(|i| (i % 251) as u8)
+                .collect();
 
-            let mut total_duration = std::time::Duration::default();
-
-            for i in 1..=iterations {
-                print!("Iteration {}/{}... ", i, iterations);
+            // Run inside a closure so the temp file is removed even on error
+            let bench_result = (|| -> std::io::Result<()> {
+                print!("Creating {} MB test file... ", size_mb);
                 std::io::stdout().flush()?;
-                let start = Instant::now();
-                let _read_data = network_io::buffered_read_file(&test_file)?;
-                let duration = start.elapsed();
-                total_duration += duration;
-                println!("{:?}", duration);
-            }
+                std::fs::write(&test_file, &data)?;
+                println!("Done.");
 
-            let avg_duration = total_duration / iterations as u32;
-            let throughput = (size_mb as f64) / avg_duration.as_secs_f64();
+                let mut total_duration = std::time::Duration::default();
 
-            println!("\nBenchmark Results:");
-            println!("  Average Duration: {:?}", avg_duration);
-            println!("  Throughput: {:.2} MB/s", throughput);
+                for i in 1..=iterations {
+                    print!("Iteration {}/{}... ", i, iterations);
+                    std::io::stdout().flush()?;
+                    let start = Instant::now();
+                    let _read_data = network_io::buffered_read_file(&test_file)?;
+                    let duration = start.elapsed();
+                    total_duration += duration;
+                    println!("{:?}", duration);
+                }
+
+                let avg_duration = total_duration / iterations as u32;
+                let throughput = (size_mb as f64) / avg_duration.as_secs_f64();
+
+                println!("\nBenchmark Results:");
+                println!("  Average Duration: {:?}", avg_duration);
+                println!("  Throughput: {:.2} MB/s", throughput);
+                println!("  Note: repeated reads may be served from the OS cache;");
+                println!("  treat results as an upper bound for network throughput.");
+                Ok(())
+            })();
 
             if test_file.exists() {
-                std::fs::remove_file(test_file)?;
+                let _ = std::fs::remove_file(&test_file);
             }
+            bench_result?;
         }
     }
 

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Represents a single entry in the deduplication index.
 ///
@@ -38,6 +38,21 @@ pub struct IndexEntry {
     pub file_path: String,
 }
 
+/// Filesystem fingerprint of an already-processed source file.
+///
+/// Allows skipping unchanged files on later runs without reading their
+/// content: if a path still has the same size and mtime, it is assumed
+/// already organized and never re-read. This is the key optimization for
+/// network shares, where re-reading every file costs a full transfer of
+/// the library.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileStamp {
+    /// File size in bytes at the time it was processed
+    pub size: u64,
+    /// Modification time as seconds since the Unix epoch
+    pub mtime_secs: i64,
+}
+
 /// A persistent index for tracking processed files and enabling idempotent operations.
 ///
 /// The index stores file hashes and metadata, allowing the application to detect
@@ -49,7 +64,19 @@ pub struct IndexEntry {
 /// This struct is not thread-safe. For concurrent access, wrap it in `Arc<Mutex<>>`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Index {
-    /// Map from hash to file information
+    /// Map from hash to file information (legacy content-dedup records;
+    /// still loaded and displayed, no longer populated by the optimistic
+    /// organize pipeline)
+    entries: HashMap<String, IndexEntry>,
+    /// Map from source path to its filesystem fingerprint, used to skip
+    /// unchanged files on later runs without any read
+    stamps: HashMap<String, FileStamp>,
+}
+
+/// Legacy on-disk layout (before file stamps were added), used to migrate
+/// old index files transparently.
+#[derive(Deserialize)]
+struct IndexV1 {
     entries: HashMap<String, IndexEntry>,
 }
 
@@ -66,7 +93,30 @@ impl Index {
     pub fn new() -> Self {
         Index {
             entries: HashMap::new(),
+            stamps: HashMap::new(),
         }
+    }
+
+    /// Records the filesystem fingerprint of a processed source file.
+    ///
+    /// On later runs, [`Index::is_unchanged`] uses this to skip the file
+    /// without reading it as long as its size and mtime have not changed.
+    pub fn add_stamp(&mut self, path: String, size: u64, mtime_secs: i64) {
+        self.stamps.insert(path, FileStamp { size, mtime_secs });
+    }
+
+    /// Returns `true` if `path` was already processed and its size and
+    /// mtime are unchanged since then.
+    pub fn is_unchanged(&self, path: &str, size: u64, mtime_secs: i64) -> bool {
+        self.stamps
+            .get(path)
+            .map(|stamp| stamp.size == size && stamp.mtime_secs == mtime_secs)
+            .unwrap_or(false)
+    }
+
+    /// Returns the number of file stamps in the index.
+    pub fn stamps_len(&self) -> usize {
+        self.stamps.len()
     }
 
     /// Checks if a hash already exists in the index.
@@ -181,8 +231,16 @@ impl Index {
     /// ```
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let data = fs::read(path)?;
-        bincode::deserialize(&data)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        match bincode::deserialize::<Index>(&data) {
+            Ok(index) => Ok(index),
+            // Migrate legacy indexes (entries only, no stamps)
+            Err(_) => bincode::deserialize::<IndexV1>(&data)
+                .map(|v1| Index {
+                    entries: v1.entries,
+                    stamps: HashMap::new(),
+                })
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+        }
     }
 
     /// Saves the index to a binary file (Bincode format).
@@ -206,9 +264,18 @@ impl Index {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
+        let path = path.as_ref();
         let data = bincode::serialize(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(path, data)?;
+
+        // Atomic write: a network failure mid-write must not corrupt an
+        // existing index, so write to a temp file then rename over the target.
+        let mut tmp_name = path.as_os_str().to_owned();
+        tmp_name.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_name);
+
+        fs::write(&tmp_path, data)?;
+        fs::rename(&tmp_path, path)?;
         Ok(())
     }
 }
@@ -366,5 +433,94 @@ mod tests {
         let index = Index::new();
         let result = index.save_to_file("/nonexistent/directory/index.bin");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_save_overwrites_existing_index() -> io::Result<()> {
+        let dir = tempdir()?;
+        let index_path = dir.path().join("test.index");
+
+        let mut index = Index::new();
+        index.add_entry("hash1".to_string(), "/file1".to_string());
+        index.save_to_file(&index_path)?;
+
+        index.add_entry("hash2".to_string(), "/file2".to_string());
+        index.save_to_file(&index_path)?;
+
+        let loaded = Index::load_from_file(&index_path)?;
+        assert_eq!(loaded.len(), 2, "Atomic save must overwrite the previous index");
+        Ok(())
+    }
+
+    #[test]
+    fn test_stamps_roundtrip() -> io::Result<()> {
+        let dir = tempdir()?;
+        let index_path = dir.path().join("test.index");
+
+        let mut index = Index::new();
+        index.add_stamp("/photos/a.jpg".to_string(), 1234, 1700000000);
+        index.save_to_file(&index_path)?;
+
+        let loaded = Index::load_from_file(&index_path)?;
+        assert_eq!(loaded.stamps_len(), 1);
+        assert!(loaded.is_unchanged("/photos/a.jpg", 1234, 1700000000));
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_unchanged_detects_modifications() {
+        let mut index = Index::new();
+        index.add_stamp("/photos/a.jpg".to_string(), 1234, 1700000000);
+
+        assert!(index.is_unchanged("/photos/a.jpg", 1234, 1700000000));
+        assert!(!index.is_unchanged("/photos/a.jpg", 9999, 1700000000), "Size change");
+        assert!(!index.is_unchanged("/photos/a.jpg", 1234, 1800000000), "Mtime change");
+        assert!(!index.is_unchanged("/photos/other.jpg", 1234, 1700000000), "Unknown path");
+    }
+
+    #[test]
+    fn test_load_migrates_legacy_v1_index() -> io::Result<()> {
+        use serde::Serialize;
+
+        // Simulate an old index file: entries map only, no stamps
+        #[derive(Serialize)]
+        struct LegacyIndex {
+            entries: HashMap<String, IndexEntry>,
+        }
+
+        let dir = tempdir()?;
+        let index_path = dir.path().join("legacy.index");
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            "hash1".to_string(),
+            IndexEntry {
+                hash: "hash1".to_string(),
+                file_path: "/old/file.jpg".to_string(),
+            },
+        );
+        let legacy = LegacyIndex { entries };
+        fs::write(&index_path, bincode::serialize(&legacy).unwrap())?;
+
+        let loaded = Index::load_from_file(&index_path)?;
+        assert_eq!(loaded.len(), 1, "Legacy entries must be preserved");
+        assert!(loaded.contains_hash("hash1"));
+        assert_eq!(loaded.stamps_len(), 0, "Migrated index starts with no stamps");
+        Ok(())
+    }
+
+    #[test]
+    fn test_save_leaves_no_temp_file() -> io::Result<()> {
+        let dir = tempdir()?;
+        let index_path = dir.path().join("test.index");
+
+        let mut index = Index::new();
+        index.add_entry("hash1".to_string(), "/file1".to_string());
+        index.save_to_file(&index_path)?;
+
+        let file_count = std::fs::read_dir(dir.path())?.count();
+        assert_eq!(file_count, 1, "Only the index file should remain, no .tmp leftover");
+        assert!(index_path.exists());
+        Ok(())
     }
 }
