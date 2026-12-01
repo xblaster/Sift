@@ -35,6 +35,10 @@
 - `sift.toml` (profil : sources, personnes, préfixes, filtres, domicile facultatif) et `evenements.toml`.
 - Ils sont à côté de la photothèque, donc privés, sauvegardés et synchronisés avec elle. L'utilisateur les
   modifie à la main. Le dépôt ne contient qu'un `sift.example.toml` fictif.
+- Un `chemin` relatif est résolu depuis la racine de la photothèque. Les sources voisines de la
+  photothèque (`../Pellicule A`) se décrivent ainsi une seule fois, que Sift tourne sur le poste
+  (partage réseau) ou sur le NAS (disque local) : c'est ce qui permet de comparer les deux au
+  pré-bench avec le même profil, donc la même empreinte.
 - Pourquoi TOML : lisible, commentable, dates natives (`du = 2025-07-12`). Une nouvelle dépendance, `toml`.
 - Écarté : options CLI répétées (trop longues, données perso dans l'historique du shell) ; un seul
   fichier (les évènements changent souvent, le profil rarement).

@@ -541,6 +541,25 @@ mod tests {
     }
 
     #[test]
+    fn relative_source_path_is_read_from_the_library_root() {
+        let s = setup();
+        put(&s.alice, "PXL_20250103_101010000.jpg", "a1");
+        // library = <tmp>/library, alice = <tmp>/phones/alice
+        fs::write(
+            s.lib.join("sift.toml"),
+            "[[source]]
+chemin = \"../phones/alice\"
+personne = \"Alice\"
+prefixe = \"A_\"
+",
+        )
+        .unwrap();
+        let report = run(&opts(&s.lib)).unwrap();
+        assert_eq!(report.sources[0].copied, 1);
+        assert!(exists(&s.lib, "2025/01/Alice/A_PXL_20250103_101010000.jpg"));
+    }
+
+    #[test]
     fn missing_source_is_reported_and_others_imported() {
         let s = setup();
         put(&s.alice, "PXL_20250103_101010000.jpg", "a1");

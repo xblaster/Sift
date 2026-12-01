@@ -118,6 +118,8 @@ prefixe  = "A_"                         # A_PXL_20250103_144949967.jpg
 filtre   = "pixel"                      # optional: camera captures only
 ```
 
+A relative `chemin` is resolved from the library root (`"../Phone A/Camera"`), so the same profile
+works over a network share and on the NAS itself.
 `[domicile]` (`lat`, `lon`) is optional and only used by `sift suggest-events`.
 A source whose folder is missing is reported and skipped; an incomplete source stops the run.
 

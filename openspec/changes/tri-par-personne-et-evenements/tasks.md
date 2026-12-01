@@ -62,6 +62,10 @@
 - [x] 9.1 README : `import`, `index-existing`, `bench`, évènements, `suggest-events`, `undo`, changement de comportement du clustering et attribution GeoNames CC-BY 4.0 ; vérifier que chaque commande documentée s'exécute
 - [x] 9.2 Répétition sur une copie réduite de la photothèque (quelques mois, deux personnes, un évènement) : pré-bench, amorçage, import simulé puis réel, évènement déclaré après coup, `undo` ; comparer durées réelles et estimées et consigner les chiffres
 
+## 10. Chemins relatifs dans le profil
+
+- [x] 10.1 Résoudre un `chemin` relatif depuis la racine de la photothèque ; test : profil `../src` chargé depuis deux montages différents de la même arborescence, et import réel lisant la source relative
+
 ### Répétition générale (9.2), 2026-12-01, sur le NAS (x86_64, binaire musl, cache vidé avant chaque mesure)
 
 Copie réduite : photothèque de 530 fichiers (4,8 Go, un mois déjà rangé par personne), deux sources

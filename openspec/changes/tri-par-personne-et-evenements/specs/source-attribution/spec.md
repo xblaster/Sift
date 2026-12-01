@@ -18,6 +18,10 @@ Le système DOIT (MUST) lire un profil de photothèque situé à la racine de la
 - **WHEN** une source du profil n'a pas de chemin ou pas de personne
 - **THEN** le système refuse de démarrer et indique la source fautive, sans traiter aucun fichier
 
+#### Scenario: Chemin relatif à la photothèque
+- **WHEN** une source déclare `chemin = "../telephones/alice"` dans le profil de `/photos`
+- **THEN** le système lit la source `/telephones/alice`, et le même profil fonctionne quel que soit l'endroit d'où la photothèque est montée
+
 #### Scenario: Source absente
 - **WHEN** le chemin d'une source n'existe pas au moment de l'import
 - **THEN** le système signale la source manquante, l'ignore et traite les autres sources

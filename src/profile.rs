@@ -102,9 +102,18 @@ impl Profile {
     }
 
     /// Loads the profile from the root of `destination`.
+    ///
+    /// A relative `chemin` is resolved from the library root, so one profile
+    /// works whether the library is reached over the network or locally.
     pub fn load(destination: &Path) -> Result<Profile, ProfileError> {
         let text = fs::read_to_string(Self::path_for(destination)).map_err(ProfileError::Io)?;
-        Self::parse(&text)
+        let mut profile = Self::parse(&text)?;
+        for s in &mut profile.sources {
+            if s.path.is_relative() {
+                s.path = normalize(&destination.join(&s.path));
+            }
+        }
+        Ok(profile)
     }
 
     /// Parses and validates a profile from its TOML text.
@@ -186,6 +195,24 @@ impl Profile {
         let content = fs::read(Self::path_for(destination)).unwrap_or_default();
         blake3::hash(&content).to_hex().to_string()
     }
+}
+
+/// Removes `.` and `..` components without touching the filesystem.
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -277,6 +304,32 @@ suffixe = " b"
         assert_eq!(ok[0].person, "A");
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].person, "B");
+    }
+
+    #[test]
+    fn relative_path_is_resolved_from_the_library_whatever_the_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        for mount in ["share-a", "share-b"] {
+            let lib = dir.path().join(mount).join("Pictures");
+            std::fs::create_dir_all(&lib).unwrap();
+            std::fs::create_dir_all(dir.path().join(mount).join("Phone A")).unwrap();
+            std::fs::write(
+                lib.join(PROFILE_FILE),
+                "[[source]]
+chemin = \"../Phone A\"
+personne = \"A\"
+",
+            )
+            .unwrap();
+            let p = Profile::load(&lib).unwrap();
+            assert_eq!(p.sources[0].path, dir.path().join(mount).join("Phone A"));
+            assert!(p.sources[0].path.is_dir());
+        }
+        // Same text, same fingerprint, from both mounts
+        assert_eq!(
+            Profile::fingerprint(&dir.path().join("share-a").join("Pictures")),
+            Profile::fingerprint(&dir.path().join("share-b").join("Pictures"))
+        );
     }
 
     #[test]

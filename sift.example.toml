@@ -8,7 +8,9 @@
 lat = 48.8566
 lon = 2.3522
 
-# One block per source. Photos are copied (never moved) from `chemin` into
+# One block per source. `chemin` may be relative to the library root
+# (e.g. "../Phone A/Camera"): the same profile then works from a network
+# share and on the NAS itself. Photos are copied (never moved) from `chemin` into
 # YYYY/MM/<personne>/, renamed with `prefixe`/`suffixe` so the author stays
 # visible even in event folders where everyone's photos are mixed.
 [[source]]
