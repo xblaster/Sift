@@ -87,8 +87,6 @@ copiées (992 fichiers / 10,7 Go avec filtre Pixel, dont 30 captures et montages
     donc sur une seule période) : 417 fichiers estimés pour 818 réels ; budget désormais réparti
     sur tout l'échantillon, 818 estimés pour 818 réels ; test ajouté ;
   - `undo` laissait le dossier d'évènement vide : les dossiers vidés sont maintenant supprimés.
-- Constat sur la vraie photothèque (hors Sift) : une des deux personnes n'a aucun fichier rangé de
-  janvier à novembre 2025 ; le premier import réel les copiera (environ 4 000 fichiers).
 
 ## Workflow follow-up
 
