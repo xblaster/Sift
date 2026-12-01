@@ -7,7 +7,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, UNIX_EPOCH};
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime};
 use rayon::prelude::*;
 
 use crate::clustering::{self, GeoPoint};
@@ -171,8 +171,8 @@ impl OrganizeContext {
 pub struct FileRecord {
     /// Original file path
     pub path: PathBuf,
-    /// Extracted date from metadata
-    pub date: Option<NaiveDate>,
+    /// Capture date and local time (EXIF, then filename, then mtime)
+    pub datetime: Option<NaiveDateTime>,
     /// GPS coordinates if available (lat, lon)
     pub location: Option<(f64, f64)>,
     /// File size in bytes
@@ -605,9 +605,12 @@ impl Orchestrator {
         let is_video = Self::VIDEO_EXTENSIONS.contains(&ext.as_str());
 
         // Fast-path: Check filename for date first (avoids remote file read entirely)
-        let filename_date = path.file_name()
+        let filename_dt = path.file_name()
             .and_then(|f| f.to_str())
-            .and_then(metadata::extract_date_from_filename);
+            .and_then(metadata::extract_datetime_from_filename);
+        let mtime_dt = || {
+            modified.map(|t| chrono::DateTime::<chrono::Local>::from(t).naive_local())
+        };
 
         // Pixel-only mode filter
         if self.context.pixel_only {
@@ -628,38 +631,21 @@ impl Orchestrator {
             }
         }
 
-        let (date, location) = if !self.context.with_clustering && filename_date.is_some() {
+        let (datetime, location) = if !self.context.with_clustering && filename_dt.is_some() {
             // Fast path: date found from filename and clustering not requested
-            (filename_date, None)
+            (filename_dt, None)
         } else if is_video {
             // Video file: date from filename or mtime
-            let date = filename_date.or_else(|| {
-                modified.map(|t| {
-                    chrono::DateTime::<chrono::Local>::from(t)
-                        .naive_local()
-                        .date()
-                })
-            });
-            (date, None)
+            (filename_dt.or_else(mtime_dt), None)
         } else {
             // Photo requiring EXIF (for GPS clustering or date fallback)
             let quick = metadata::extract_exif_quick(path, self.context.with_clustering);
-            let date = quick
-                .date
-                .or(filename_date)
-                .or_else(|| {
-                    modified.map(|t| {
-                        chrono::DateTime::<chrono::Local>::from(t)
-                            .naive_local()
-                            .date()
-                    })
-                });
-            (date, quick.gps)
+            (quick.datetime.or(filename_dt).or_else(mtime_dt), quick.gps)
         };
 
         AnalyzeOutcome::Record(FileRecord {
             path: path.clone(),
-            date,
+            datetime,
             location,
             size,
             mtime_secs,
@@ -740,7 +726,7 @@ impl Orchestrator {
         // Temporal inheritance for videos and non-GPS photos taken on the same vacation day
         let mut date_to_location_counts: std::collections::HashMap<NaiveDate, std::collections::HashMap<String, usize>> = std::collections::HashMap::new();
         for (i, record) in records.iter().enumerate() {
-            if let (Some(date), Some(loc)) = (record.date, &locations[i]) {
+            if let (Some(date), Some(loc)) = (record.datetime.map(|dt| dt.date()), &locations[i]) {
                 *date_to_location_counts.entry(date).or_default().entry(loc.clone()).or_insert(0) += 1;
             }
         }
@@ -755,7 +741,7 @@ impl Orchestrator {
         let mut inherited_count = 0;
         for (i, record) in records.iter().enumerate() {
             if locations[i].is_none() {
-                if let Some(date) = record.date {
+                if let Some(date) = record.datetime.map(|dt| dt.date()) {
                     if let Some(loc) = date_to_dominant_location.get(&date) {
                         locations[i] = Some(loc.clone());
                         inherited_count += 1;
@@ -776,7 +762,7 @@ impl Orchestrator {
     /// Files with a cluster location go to `YYYY/MM/DD/<location>/`, the rest
     /// to `YYYY/MM/DD/`.
     fn organize_file(&self, record: &FileRecord, location: Option<&str>) -> io::Result<(PathBuf, bool)> {
-        let date = record.date.ok_or_else(|| {
+        let date = record.datetime.map(|dt| dt.date()).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Cannot organize file without date",
@@ -895,6 +881,37 @@ mod tests {
         assert_eq!(index_path, custom_path);
     }
 
+    fn analyze_single(name: &str) -> FileRecord {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(name);
+        fs::write(&path, b"not a real image").unwrap();
+        let ctx = OrganizeContext::new(
+            dir.path().to_path_buf(),
+            dir.path().join("dest"),
+            false, None, None, true, false, None, None,
+        );
+        let orch = Orchestrator::new(ctx);
+        match orch.analyze_one(&path, &Index::new()) {
+            AnalyzeOutcome::Record(r) => r,
+            _ => panic!("expected a record for {}", name),
+        }
+    }
+
+    #[test]
+    fn test_analyze_datetime_photo_video_and_no_time() {
+        // Photo without EXIF: time comes from the camera filename
+        let photo = analyze_single("PXL_20250103_144949967.jpg");
+        assert_eq!(photo.datetime.unwrap().to_string(), "2025-01-03 14:49:49");
+        // Video: dated from its filename, with time
+        let video = analyze_single("PXL_20250726_230501000.mp4");
+        assert_eq!(video.datetime.unwrap().to_string(), "2025-07-26 23:05:01");
+        // Filename with a date but no time: midnight
+        let no_time = analyze_single("photo_20240212.jpg");
+        assert_eq!(no_time.datetime.unwrap().to_string(), "2024-02-12 00:00:00");
+        // No date anywhere: falls back to mtime (today), never None
+        assert!(analyze_single("DSC_0415.JPG").datetime.is_some());
+    }
+
     #[test]
     fn test_stats_default() {
         let stats = OrganizeStats::default();
@@ -907,7 +924,7 @@ mod tests {
     fn test_file_record_creation() {
         let record = FileRecord {
             path: PathBuf::from("/source/photo.jpg"),
-            date: None,
+            datetime: None,
             location: None,
             size: 1024,
             mtime_secs: 1700000000,
@@ -916,7 +933,7 @@ mod tests {
         assert_eq!(record.path, PathBuf::from("/source/photo.jpg"));
         assert_eq!(record.size, 1024);
         assert_eq!(record.mtime_secs, 1700000000);
-        assert!(record.date.is_none());
+        assert!(record.datetime.is_none());
         assert!(record.location.is_none());
     }
 
@@ -924,24 +941,24 @@ mod tests {
     fn test_file_record_with_date() {
         use chrono::NaiveDate;
 
-        let date = NaiveDate::from_ymd_opt(2024, 2, 11);
+        let datetime = NaiveDate::from_ymd_opt(2024, 2, 11).and_then(|d| d.and_hms_opt(10, 0, 0));
         let record = FileRecord {
             path: PathBuf::from("/source/photo.jpg"),
-            date,
+            datetime,
             location: None,
             size: 0,
             mtime_secs: 0,
         };
 
-        assert!(record.date.is_some());
-        assert_eq!(record.date.unwrap().year(), 2024);
+        assert!(record.datetime.is_some());
+        assert_eq!(record.datetime.unwrap().year(), 2024);
     }
 
     #[test]
     fn test_file_record_with_location() {
         let record = FileRecord {
             path: PathBuf::from("/source/photo.jpg"),
-            date: None,
+            datetime: None,
             location: Some((37.7749, -122.4194)), // San Francisco
             size: 0,
             mtime_secs: 0,
@@ -1319,7 +1336,7 @@ mod tests {
 
         let records = vec![FileRecord {
             path: PathBuf::from("/photo.jpg"),
-            date: None,
+            datetime: None,
             location: Some((48.85, 2.35)),
             size: 0,
             mtime_secs: 0,
@@ -1348,7 +1365,7 @@ mod tests {
 
         let records = vec![FileRecord {
             path: PathBuf::from("/photo.jpg"),
-            date: None,
+            datetime: None,
             location: None,
             size: 0,
             mtime_secs: 0,

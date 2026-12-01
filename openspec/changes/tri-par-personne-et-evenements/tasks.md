@@ -2,20 +2,26 @@
 
 ## 1. Base et dépendances
 
-- [ ] 1.1 Partir de la branche `wip/2026-08-pixel-prefixe-geo`, ajouter la dépendance `toml` et vérifier que `cargo build` et `cargo test` passent
-- [ ] 1.2 Faire le point avec `implement-organize-feature` (tâches restantes, deltas sur les mêmes specs) et noter dans ce fichier l'ordre d'archivage retenu
+- [x] 1.1 Partir de la branche `wip/2026-08-pixel-prefixe-geo`, ajouter la dépendance `toml` et vérifier que `cargo build` et `cargo test` passent
+- [x] 1.2 Faire le point avec `implement-organize-feature` (tâches restantes, deltas sur les mêmes specs) et noter dans ce fichier l'ordre d'archivage retenu
+
+  Ordre retenu : archiver `implement-organize-feature` **d'abord** (ses deltas sont la base que ce change
+  modifie), puis celui-ci. Ses tâches ouvertes 6.1 à 6.5, 7.2 et 12.5 (clustering global en
+  `AAAA/MM/JJ/Lieu/`) sont rendues caduques par le clustering limité aux évènements : à cocher comme
+  « remplacées par `tri-par-personne-et-evenements` » avant son archivage. Ses autres tâches ouvertes
+  (réseau, tests de reprise, couverture, docs) restent indépendantes.
 
 ## 2. Profil privé et attribution des sources
 
-- [ ] 2.1 Lire `sift.toml` (sources, personne, préfixe, suffixe, filtre, domicile facultatif) avec erreurs nommées pour une source incomplète ; tests unitaires profil valide, invalide et source absente
-- [ ] 2.2 Ajouter `sift.example.toml` fictif et une section README « Profil » ; vérifier par grep que ni le dépôt ni les tests ne contiennent de chemin ou de nom réel
+- [x] 2.1 Lire `sift.toml` (sources, personne, préfixe, suffixe, filtre, domicile facultatif) avec erreurs nommées pour une source incomplète ; tests unitaires profil valide, invalide et source absente
+- [x] 2.2 Ajouter `sift.example.toml` fictif et une section README « Profil » ; vérifier par grep que ni le dépôt ni les tests ne contiennent de chemin ou de nom réel
 - [ ] 2.3 Commande `sift import <destination> [--dry-run] [--with-clustering]` qui enchaîne les sources du profil avec résumé par source ; test d'intégration sur deux sources temporaires
 - [ ] 2.4 Test garantissant qu'une source est identique (liste et empreintes) avant et après un import réel
 
 ## 3. Date-heure et placement
 
-- [ ] 3.1 Passer `FileRecord.date` en date-heure (EXIF, nom `AAAAMMJJ_HHMMSS`, mtime) ; tests sur photo, vidéo et nom sans heure
-- [ ] 3.2 Fonction pure de placement (évènement, puis personne `AAAA/MM/<Personne>/`, puis `AAAA/MM/JJ/`) ; tests table couvrant chaque scénario de `chronological-organization` et `event-organization`
+- [x] 3.1 Passer `FileRecord.date` en date-heure (EXIF, nom `AAAAMMJJ_HHMMSS`, mtime) ; tests sur photo, vidéo et nom sans heure
+- [x] 3.2 Fonction pure de placement (évènement, puis personne `AAAA/MM/<Personne>/`, puis `AAAA/MM/JJ/`) ; tests table couvrant chaque scénario de `chronological-organization` et `event-organization`
 - [ ] 3.3 Brancher l'import et `organize` sur cette fonction ; vérifier que `cargo test` passe et que `organize` sans profil range toujours en `AAAA/MM/JJ/`
 
 ## 4. Amorçage de l'index

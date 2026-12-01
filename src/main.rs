@@ -55,6 +55,9 @@ pub mod geonames;
 pub mod network_io;
 pub mod cli;
 pub mod organize;
+pub mod profile;
+pub mod events;
+pub mod placement;
 
 use std::error::Error;
 use std::path::PathBuf;

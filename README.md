@@ -100,6 +100,27 @@ source/photo_20240212.jpg →  dest/2024/02/12/photo_20240212.jpg
 ✓ **Network Optimized** - Buffered I/O for SMB/NFS storage
 ✓ **Dry Run Support** - Preview changes before executing
 
+## 👪 Family Library: Profile, People and Events
+
+For a shared library fed by several phones, Sift keeps track of **who took each photo**.
+Everything personal lives in two files at the **root of the library** (the destination), never in
+this repository.
+
+### Profile (`sift.toml`)
+
+Copy [`sift.example.toml`](sift.example.toml) to `<library>/sift.toml` and describe your sources:
+
+```toml
+[[source]]
+chemin   = "/mnt/phones/alice/Camera"   # copied from, never modified
+personne = "Alice"                      # folder name: YYYY/MM/Alice/
+prefixe  = "A_"                         # A_PXL_20250103_144949967.jpg
+filtre   = "pixel"                      # optional: camera captures only
+```
+
+`[domicile]` (`lat`, `lon`) is optional and only used by `sift suggest-events`.
+A source whose folder is missing is reported and skipped; an incomplete source stops the run.
+
 ## 🏗️ How It Works
 
 ### Architecture

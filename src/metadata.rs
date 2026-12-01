@@ -14,7 +14,7 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
-use chrono::{DateTime, Local, NaiveDate, Datelike};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, Datelike};
 use exif::{In, Tag};
 use std::fs;
 use std::io;
@@ -94,6 +94,8 @@ pub fn extract_exif_date<P: AsRef<Path>>(path: P) -> Option<NaiveDate> {
 pub struct QuickExif {
     /// Capture date from `DateTimeOriginal`, if present
     pub date: Option<NaiveDate>,
+    /// Capture date and local time from `DateTimeOriginal`, if present
+    pub datetime: Option<NaiveDateTime>,
     /// GPS coordinates in decimal degrees, if present and valid
     pub gps: Option<(f64, f64)>,
     /// Whether EXIF indicates a Google Pixel camera device
@@ -117,7 +119,8 @@ pub fn extract_exif_quick<P: AsRef<Path>>(path: P, with_gps: bool) -> QuickExif 
         return quick;
     };
 
-    quick.date = date_from_exif(&exif);
+    quick.datetime = datetime_from_exif(&exif);
+    quick.date = quick.datetime.map(|dt| dt.date());
     if with_gps {
         quick.gps = gps_from_exif(&exif);
     }
@@ -163,16 +166,37 @@ pub fn is_google_pixel<P: AsRef<Path>>(path: P) -> bool {
 
 /// Reads `DateTimeOriginal` from an already-parsed EXIF block.
 fn date_from_exif(exif: &exif::Exif) -> Option<NaiveDate> {
+    datetime_from_exif(exif).map(|dt| dt.date())
+}
+
+/// Reads `DateTimeOriginal` (date and local camera time) from a parsed EXIF block.
+///
+/// A value without a usable time part yields midnight.
+fn datetime_from_exif(exif: &exif::Exif) -> Option<NaiveDateTime> {
     let field = exif.get_field(Tag::DateTimeOriginal, In::PRIMARY)?;
-    let value = format!("{}", field.display_value());
-    // EXIF date format is usually "YYYY:MM:DD HH:MM:SS"
-    if value.len() >= 10 {
-        let year = value[0..4].parse::<i32>().ok()?;
-        let month = value[5..7].parse::<u32>().ok()?;
-        let day = value[8..10].parse::<u32>().ok()?;
-        return NaiveDate::from_ymd_opt(year, month, day);
+    parse_exif_datetime(&format!("{}", field.display_value()))
+}
+
+/// Parses an EXIF date-time string ("YYYY:MM:DD HH:MM:SS" or "YYYY-MM-DD HH:MM:SS").
+pub fn parse_exif_datetime(value: &str) -> Option<NaiveDateTime> {
+    let value = value.trim().trim_matches('"');
+    if value.len() < 10 || !value.is_char_boundary(10) {
+        return None;
     }
-    None
+    let year = value[0..4].parse::<i32>().ok()?;
+    let month = value[5..7].parse::<u32>().ok()?;
+    let day = value[8..10].parse::<u32>().ok()?;
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let time = (value.len() >= 19 && value.is_char_boundary(19))
+        .then(|| {
+            let h = value[11..13].parse::<u32>().ok()?;
+            let m = value[14..16].parse::<u32>().ok()?;
+            let s = value[17..19].parse::<u32>().ok()?;
+            NaiveTime::from_hms_opt(h, m, s)
+        })
+        .flatten()
+        .unwrap_or(NaiveTime::MIN);
+    Some(date.and_time(time))
 }
 
 /// Converts GPS DMS (degrees, minutes, seconds) coordinates to decimal degrees.
@@ -410,6 +434,40 @@ pub fn extract_date_from_filename(filename: &str) -> Option<NaiveDate> {
         }
     }
     None
+}
+
+/// Extracts a date and time from a filename.
+///
+/// Recognizes a time right after the date, as cameras name files:
+/// `PXL_20250103_144949967`, `20190329_130910`, `2024-02-21-184723136`,
+/// `IMG_20240101_101010`. A filename with a date but no time yields midnight.
+pub fn extract_datetime_from_filename(filename: &str) -> Option<NaiveDateTime> {
+    let date = extract_date_from_filename(filename)?;
+    let bytes = filename.as_bytes();
+    let ymd_compact = format!("{}", date.format("%Y%m%d"));
+    let ymd_dashed = format!("{}", date.format("%Y-%m-%d"));
+    let ymd_under = format!("{}", date.format("%Y_%m_%d"));
+
+    for pattern in [&ymd_compact, &ymd_dashed, &ymd_under] {
+        if let Some(pos) = filename.find(pattern.as_str()) {
+            let after = pos + pattern.len();
+            // separator then 6 digits HHMMSS
+            if bytes.len() >= after + 7
+                && matches!(bytes[after], b'_' | b'-' | b' ' | b'T')
+                && bytes[after + 1..after + 7].iter().all(|b| b.is_ascii_digit())
+            {
+                let digits = &filename[after + 1..after + 7];
+                let h = digits[0..2].parse::<u32>().ok();
+                let m = digits[2..4].parse::<u32>().ok();
+                let s = digits[4..6].parse::<u32>().ok();
+                if let (Some(h), Some(m), Some(s)) = (h, m, s)
+                    && let Some(time) = NaiveTime::from_hms_opt(h, m, s) {
+                        return Some(date.and_time(time));
+                    }
+            }
+        }
+    }
+    Some(date.and_time(NaiveTime::MIN))
 }
 
 /// Extracts date using a priority-based fallback strategy.
@@ -661,7 +719,38 @@ mod tests {
     fn test_extract_exif_quick_missing_file() {
         let quick = extract_exif_quick("/nonexistent/photo.jpg", true);
         assert!(quick.date.is_none());
+        assert!(quick.datetime.is_none());
         assert!(quick.gps.is_none());
+    }
+
+    #[test]
+    fn test_parse_exif_datetime_with_and_without_time() {
+        let dt = parse_exif_datetime("2025:07:27 03:12:45").unwrap();
+        assert_eq!(dt.to_string(), "2025-07-27 03:12:45");
+        let dt = parse_exif_datetime("2025-07-27 03:12:45").unwrap();
+        assert_eq!(dt.to_string(), "2025-07-27 03:12:45");
+        let midnight = parse_exif_datetime("2025:07:27").unwrap();
+        assert_eq!(midnight.to_string(), "2025-07-27 00:00:00");
+        assert!(parse_exif_datetime("garbage").is_none());
+        assert!(parse_exif_datetime("2025:13:40 10:00:00").is_none());
+    }
+
+    #[test]
+    fn test_extract_datetime_from_camera_filenames() {
+        let cases = [
+            ("PXL_20250103_144949967.jpg", "2025-01-03 14:49:49"),
+            ("PXL_20250102_113546774.TS.mp4", "2025-01-02 11:35:46"),
+            ("20190329_130910.jpg", "2019-03-29 13:09:10"),
+            ("2024-02-21-184723136.mp4", "2024-02-21 18:47:23"),
+            ("IMG_20240101_101010.jpg", "2024-01-01 10:10:10"),
+            ("VID-20240101-WA0001.mp4", "2024-01-01 00:00:00"),
+            ("photo_20240212.jpg", "2024-02-12 00:00:00"),
+        ];
+        for (name, expected) in cases {
+            let dt = extract_datetime_from_filename(name).unwrap_or_else(|| panic!("{}", name));
+            assert_eq!(dt.to_string(), expected, "{}", name);
+        }
+        assert!(extract_datetime_from_filename("DSC_0415.JPG").is_none());
     }
 
     #[test]

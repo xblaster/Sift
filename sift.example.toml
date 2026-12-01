@@ -1,0 +1,24 @@
+# Example library profile. Copy it as `sift.toml` at the ROOT OF YOUR PHOTO
+# LIBRARY (the destination), never into this repository: it describes private
+# folders and people. All values below are fictitious.
+
+# Optional: home position, used by `sift suggest-events` to spot trips.
+# Without it, home is the dominant place of the previous 60 days.
+[domicile]
+lat = 48.8566
+lon = 2.3522
+
+# One block per source. Photos are copied (never moved) from `chemin` into
+# YYYY/MM/<personne>/, renamed with `prefixe`/`suffixe` so the author stays
+# visible even in event folders where everyone's photos are mixed.
+[[source]]
+chemin   = "/mnt/phones/alice/Camera"
+personne = "Alice"
+prefixe  = "A_"
+filtre   = "pixel"        # optional: keep only Google Pixel camera captures
+
+[[source]]
+chemin   = "/mnt/phones/bob/Camera"
+personne = "Bob"
+prefixe  = "B_"
+# suffixe = " b"          # optional, inserted before the extension
