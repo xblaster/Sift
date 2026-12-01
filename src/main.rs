@@ -58,6 +58,13 @@ pub mod organize;
 pub mod profile;
 pub mod events;
 pub mod placement;
+pub mod library;
+pub mod journal;
+pub mod places;
+pub mod import;
+pub mod bench;
+pub mod bootstrap;
+pub mod suggest;
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -96,6 +103,43 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
             let mut orchestrator = Orchestrator::new(ctx);
             orchestrator.run()?;
+        }
+
+        Commands::Import { destination, dry_run, with_clustering, jobs, sans_bench } => {
+            let opts = import::ImportOptions {
+                destination,
+                dry_run,
+                with_clustering,
+                jobs,
+                skip_bench: sans_bench,
+            };
+            import::run(&opts)?;
+        }
+
+        Commands::IndexExisting { destination, jobs, sans_bench } => {
+            bootstrap::run(&destination, jobs, sans_bench)?;
+        }
+
+        Commands::Undo { journal } => {
+            let root = journal::root_of(&journal)?;
+            let index_path = root.join(library::INDEX_FILE);
+            let mut idx = import::load_index(&root)?;
+            let report = journal::undo(&journal, &mut idx)?;
+            idx.save_to_file(&index_path)?;
+            eprintln!(
+                "Undo: {} restored, {} never moved, {} left in place",
+                report.restored,
+                report.not_moved,
+                report.left.len()
+            );
+        }
+
+        Commands::Bench { destination, sample, sans_ecriture } => {
+            bench::run(&destination, sample, !sans_ecriture)?;
+        }
+
+        Commands::SuggestEvents { destination, distance_km } => {
+            suggest::run(&destination, distance_km)?;
         }
 
         Commands::Hash { path, recursive } => {

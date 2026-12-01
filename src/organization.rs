@@ -125,6 +125,41 @@ fn resolve_destination(
     )))
 }
 
+/// Copies `source` into `dest_dir` under `file_name` (created if needed).
+///
+/// An identical file already at that name is reused (`copied = false`); a
+/// different file at that name gets a free `_1`, `_2`... name instead.
+/// Returns the final path and whether a copy was made.
+pub fn copy_into(source: &Path, dest_dir: &Path, file_name: &OsStr) -> io::Result<(PathBuf, bool)> {
+    fs::create_dir_all(dest_dir)?;
+    let (dest_file, already_present) = resolve_destination(source, dest_dir, file_name)?;
+    if !already_present {
+        network_io::copy_file_with_retries(source, &dest_file)?;
+    }
+    Ok((dest_file, !already_present))
+}
+
+/// Returns `dir/name` if free, else the first free `stem_N.ext` (N >= 1).
+pub fn free_name(dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
+    let primary = dir.join(name);
+    if !primary.exists() {
+        return Ok(primary);
+    }
+    let name_path = Path::new(name);
+    let stem = name_path.file_stem().unwrap_or(name).to_string_lossy().to_string();
+    let ext = name_path.extension().map(|e| e.to_string_lossy().to_string());
+    for n in 1..10_000 {
+        let candidate = match &ext {
+            Some(e) => dir.join(format!("{}_{}.{}", stem, n, e)),
+            None => dir.join(format!("{}_{}", stem, n)),
+        };
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::other(format!("no free name for {:?} in {:?}", name, dir)))
+}
+
 /// Organizes a file into a chronological folder structure (YYYY/MM/DD).
 ///
 /// Creates the necessary directory structure and copies the file to the destination.

@@ -96,6 +96,90 @@ pub enum Commands {
         suffix: Option<String>,
     },
 
+    /// Import every source of the library profile (`<LIBRARY>/sift.toml`).
+    ///
+    /// Photos go to YYYY/MM/<Person>/ with their source prefix, or to the
+    /// folder of a declared event (`<LIBRARY>/evenements.toml`). Sources are
+    /// only read. Photos already filed that now fall in a declared event are
+    /// moved (journaled, see `sift undo`).
+    Import {
+        /// Library root (holds sift.toml, evenements.toml and the index)
+        #[arg(value_name = "LIBRARY")]
+        destination: PathBuf,
+
+        /// Print the plan without copying, moving or saving anything
+        #[arg(short, long)]
+        dry_run: bool,
+
+        /// Name place subfolders inside events (geographic clustering)
+        #[arg(short, long)]
+        with_clustering: bool,
+
+        /// Number of parallel workers (default: CPU count)
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
+
+        /// Allow a large real run without a recent preflight bench
+        #[arg(long)]
+        sans_bench: bool,
+    },
+
+    /// Index the photos already in a library, before its first import.
+    ///
+    /// Hashes every media file so that an import never copies again a photo
+    /// already filed, whatever its name or folder. Resumable.
+    IndexExisting {
+        /// Library root
+        #[arg(value_name = "LIBRARY")]
+        destination: PathBuf,
+
+        /// Number of parallel workers (default: CPU count)
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
+
+        /// Allow a large run without a recent preflight bench
+        #[arg(long)]
+        sans_bench: bool,
+    },
+
+    /// Undo the moves recorded in a journal (`<LIBRARY>/.sift/journal-*.tsv`)
+    Undo {
+        /// Journal file written by `sift import`
+        #[arg(value_name = "JOURNAL")]
+        journal: PathBuf,
+    },
+
+    /// Preflight bench: measure a sample and check a large run before launching it.
+    ///
+    /// Never modifies photos, sources or the index. Writes a report in
+    /// `<LIBRARY>/.sift/`, required by large real imports.
+    Bench {
+        /// Library root
+        #[arg(value_name = "LIBRARY")]
+        destination: PathBuf,
+
+        /// Files sampled per source and in the library
+        #[arg(long = "echantillon", default_value_t = 200)]
+        sample: usize,
+
+        /// Skip the write test (only the report is written)
+        #[arg(long)]
+        sans_ecriture: bool,
+    },
+
+    /// Suggest holiday periods spent away from home, as `evenements.toml` entries.
+    ///
+    /// Prints suggestions only: nothing is written or moved.
+    SuggestEvents {
+        /// Library root
+        #[arg(value_name = "LIBRARY")]
+        destination: PathBuf,
+
+        /// Minimum distance from home, in km
+        #[arg(long = "distance-km", default_value_t = 50.0)]
+        distance_km: f64,
+    },
+
     /// Hash a file or directory
     Hash {
         /// File or directory to hash

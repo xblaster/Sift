@@ -7,20 +7,17 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, UNIX_EPOCH};
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::NaiveDateTime;
 use rayon::prelude::*;
 
-use crate::clustering::{self, GeoPoint};
-use crate::geonames;
+use crate::events::{Event, Events};
 use crate::index::Index;
 use crate::metadata;
 use crate::network_io;
 use crate::organization;
+use crate::placement;
+use crate::places;
 
-/// Maximum distance (km) between points in the same geographic cluster.
-const CLUSTER_EPS_KM: f64 = 1.0;
-/// Minimum number of photos to form a geographic cluster.
-const CLUSTER_MIN_POINTS: usize = 3;
 
 /// Renders an in-place progress bar on stderr (carriage-return based).
 ///
@@ -193,6 +190,15 @@ enum AnalyzeOutcome {
     Failed(String),
 }
 
+/// Result of scanning and analyzing one source (see `Orchestrator::analyze_source`).
+pub(crate) struct SourceAnalysis {
+    pub scanned: usize,
+    pub records: Vec<FileRecord>,
+    pub errors: Vec<String>,
+    pub unchanged: usize,
+    pub filtered: usize,
+}
+
 /// Statistics for an organize operation.
 ///
 /// Tracks metrics about the organization process, including counts of files
@@ -301,6 +307,13 @@ impl Orchestrator {
             eprintln!("[DRY RUN] No files will be copied and the index will not be saved");
         }
 
+        // Declared events (missing file = none); an invalid file stops the run
+        let events = Events::load(&self.context.destination)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        if !events.is_empty() {
+            eprintln!("{} declared event(s)", events.list.len());
+        }
+
         // Stage 1: Load index
         eprintln!("Loading index...");
         let mut index = self.load_index()?;
@@ -353,8 +366,16 @@ impl Orchestrator {
             skipped_non_pixel,
         );
 
-        // Stage 4: Assign geographic cluster locations
-        let locations = self.assign_locations(&records);
+        // Stage 4: events, and place subfolders inside events
+        let event_of: Vec<Option<usize>> = records
+            .iter()
+            .map(|r| {
+                r.datetime
+                    .and_then(|dt| events.find(dt))
+                    .and_then(|ev| events.list.iter().position(|e| e == ev))
+            })
+            .collect();
+        let locations = self.assign_locations(&records, &event_of);
 
         // Stage 5: Organize files. Optimistic dedup: no upfront hashing;
         // content is compared only when a name collision occurs at the
@@ -364,12 +385,13 @@ impl Orchestrator {
         let organize_start = Instant::now();
         let progress_step = (to_organize.max(1) / 50).clamp(1, 500);
 
-        for (i, (record, location)) in records.into_iter().zip(locations).enumerate() {
+        for (i, ((record, location), ev)) in records.into_iter().zip(locations).zip(event_of).enumerate() {
             if self.context.dry_run {
                 eprintln!("[DRY RUN] Would organize {:?}", record.path);
                 self.stats.files_organized += 1;
             } else {
-                match self.organize_file(&record, location.as_deref()) {
+                let event = ev.map(|n| &events.list[n]);
+                match self.organize_file(&record, event, location.as_deref()) {
                     Ok((_, copied)) => {
                         if copied {
                             self.stats.files_organized += 1;
@@ -443,6 +465,26 @@ impl Orchestrator {
         }
 
         Ok(self.stats.clone())
+    }
+
+    /// Scans and analyzes the source without organizing anything.
+    ///
+    /// Used by `sift import`, which runs its own placement, deduplication
+    /// and copy stages across all the sources of a profile.
+    pub(crate) fn analyze_source(&self, index: &Index) -> io::Result<SourceAnalysis> {
+        let files = self.scan_source()?;
+        let scanned = files.len();
+        let (records, errors, unchanged, filtered) = match self.context.jobs {
+            Some(n) => {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build()
+                    .map_err(io::Error::other)?;
+                pool.install(|| self.analyze_files(&files, index))
+            }
+            None => self.analyze_files(&files, index),
+        };
+        Ok(SourceAnalysis { scanned, records, errors, unchanged, filtered })
     }
 
     /// Loads the index from the destination directory.
@@ -652,164 +694,46 @@ impl Orchestrator {
         })
     }
 
-    /// Assigns a cluster location name to each record when clustering is enabled.
-    ///
-    /// Runs DBSCAN over the records that have GPS coordinates, then reverse
-    /// geocodes each cluster's centroid against the embedded GeoNames database.
-    /// Records without GPS data or outside any cluster get `None` and fall back
-    /// Assigns a cluster location name to each record when clustering is enabled.
-    ///
-    /// 1. Runs DBSCAN over records with GPS coordinates to find spatial clusters.
-    /// 2. Reverse geocodes cluster centroids and isolated GPS points against the 34,000+ GeoNames database.
-    /// 3. Videos and non-GPS photos taken on the same day inherit the dominant location of that day.
-    fn assign_locations(&self, records: &[FileRecord]) -> Vec<Option<String>> {
-        let mut locations = vec![None; records.len()];
-        if !self.context.with_clustering {
-            return locations;
-        }
-
-        // GeoPoint.id stores the index into `records`
-        let points: Vec<GeoPoint> = records
+    /// Assigns a place to each record: only inside declared events, and only
+    /// when clustering is enabled (see [`crate::places`]).
+    pub(crate) fn assign_locations(
+        &self,
+        records: &[FileRecord],
+        event_of: &[Option<usize>],
+    ) -> Vec<Option<String>> {
+        let inputs: Vec<places::PlaceInput> = records
             .iter()
-            .enumerate()
-            .filter_map(|(i, record)| {
-                record.location.map(|(lat, lon)| GeoPoint {
-                    id: i,
-                    latitude: lat,
-                    longitude: lon,
-                })
-            })
+            .map(|r| places::PlaceInput { day: r.datetime.map(|dt| dt.date()), gps: r.location })
             .collect();
-
-        if points.is_empty() {
-            eprintln!("Clustering enabled but no photos have GPS coordinates");
-            return locations;
-        }
-
-        eprintln!("Clustering {} photos with GPS coordinates...", points.len());
-        let geonames_db = geonames::load_geonames();
-        let clusters = clustering::dbscan(&points, CLUSTER_EPS_KM, CLUSTER_MIN_POINTS);
-
-        let mut assigned_point_ids = std::collections::HashSet::new();
-
-        for (cluster_id, member_indices) in clusters {
-            // Reverse geocode the cluster centroid
-            let (lat_sum, lon_sum) = member_indices.iter().fold((0.0, 0.0), |acc, &i| {
-                (acc.0 + points[i].latitude, acc.1 + points[i].longitude)
-            });
-            let count = member_indices.len() as f64;
-            let centroid = GeoPoint {
-                id: 0,
-                latitude: lat_sum / count,
-                longitude: lon_sum / count,
-            };
-
-            if let Some(name) = clustering::find_closest_location(&centroid, &geonames_db) {
-                eprintln!("Cluster {}: {} ({} photos)", cluster_id, name, member_indices.len());
-                for &point_index in &member_indices {
-                    let record_id = points[point_index].id;
-                    locations[record_id] = Some(name.clone());
-                    assigned_point_ids.insert(record_id);
-                }
-            }
-        }
-
-        // Isolated GPS points (outside multi-photo DBSCAN clusters): assign nearest city directly
-        for pt in &points {
-            if !assigned_point_ids.contains(&pt.id) {
-                if let Some(name) = clustering::find_closest_location(pt, &geonames_db) {
-                    locations[pt.id] = Some(name);
-                }
-            }
-        }
-
-        // Temporal inheritance for videos and non-GPS photos taken on the same vacation day
-        let mut date_to_location_counts: std::collections::HashMap<NaiveDate, std::collections::HashMap<String, usize>> = std::collections::HashMap::new();
-        for (i, record) in records.iter().enumerate() {
-            if let (Some(date), Some(loc)) = (record.datetime.map(|dt| dt.date()), &locations[i]) {
-                *date_to_location_counts.entry(date).or_default().entry(loc.clone()).or_insert(0) += 1;
-            }
-        }
-
-        let date_to_dominant_location: std::collections::HashMap<NaiveDate, String> = date_to_location_counts
-            .into_iter()
-            .filter_map(|(date, counts)| {
-                counts.into_iter().max_by_key(|(_, count)| *count).map(|(loc, _)| (date, loc))
-            })
-            .collect();
-
-        let mut inherited_count = 0;
-        for (i, record) in records.iter().enumerate() {
-            if locations[i].is_none() {
-                if let Some(date) = record.datetime.map(|dt| dt.date()) {
-                    if let Some(loc) = date_to_dominant_location.get(&date) {
-                        locations[i] = Some(loc.clone());
-                        inherited_count += 1;
-                    }
-                }
-            }
-        }
-
-        if inherited_count > 0 {
-            eprintln!("Assigned location to {} videos/photos from daily cluster", inherited_count);
-        }
-
-        locations
+        places::places_by_event(&inputs, event_of, self.context.with_clustering)
     }
 
-    /// Organizes a single file to its destination.
-    ///
-    /// Files with a cluster location go to `YYYY/MM/DD/<location>/`, the rest
-    /// to `YYYY/MM/DD/`.
-    fn organize_file(&self, record: &FileRecord, location: Option<&str>) -> io::Result<(PathBuf, bool)> {
-        let date = record.datetime.map(|dt| dt.date()).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Cannot organize file without date",
-            )
+    /// Organizes a single file to its destination, following the placement
+    /// rule (event, then person, then day). `organize` has no person.
+    fn organize_file(
+        &self,
+        record: &FileRecord,
+        event: Option<&Event>,
+        location: Option<&str>,
+    ) -> io::Result<(PathBuf, bool)> {
+        let datetime = record.datetime.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Cannot organize file without date")
         })?;
-
-        let mut custom_name_str = None;
-        if self.context.prefix.is_some() || self.context.suffix.is_some() {
-            let stem = record.path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let ext = record.path.extension().and_then(|e| e.to_str());
-
-            let mut new_stem = stem.to_string();
-            if let Some(ref p) = self.context.prefix {
-                if !new_stem.starts_with(p) {
-                    new_stem = format!("{}{}", p, new_stem);
-                }
-            }
-            if let Some(ref s) = self.context.suffix {
-                if !new_stem.ends_with(s) {
-                    new_stem = format!("{}{}", new_stem, s);
-                }
-            }
-
-            let final_name = match ext {
-                Some(e) => format!("{}.{}", new_stem, e),
-                None => new_stem,
-            };
-            custom_name_str = Some(final_name);
-        }
-
-        let custom_os_str = custom_name_str.as_ref().map(std::ffi::OsStr::new);
-
-        match location {
-            Some(location_name) => organization::organize_by_date_and_location_with_custom_name(
-                record.path.as_path(),
-                self.context.destination.as_path(),
-                date,
-                location_name,
-                custom_os_str,
-            ),
-            None => organization::organize_by_date_with_custom_name(
-                record.path.as_path(),
-                self.context.destination.as_path(),
-                date,
-                custom_os_str,
-            ),
-        }
+        let file_name = record
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid file name"))?;
+        let name = placement::tagged_name(
+            file_name,
+            self.context.prefix.as_deref(),
+            self.context.suffix.as_deref(),
+        );
+        let dir = self
+            .context
+            .destination
+            .join(placement::place(datetime, None, event, location));
+        organization::copy_into(&record.path, &dir, std::ffi::OsStr::new(&name))
     }
 }
 
@@ -1342,7 +1266,7 @@ mod tests {
             mtime_secs: 0,
         }];
 
-        let locations = orchestrator.assign_locations(&records);
+        let locations = orchestrator.assign_locations(&records, &[Some(0)]);
         assert_eq!(locations, vec![None], "Clustering disabled: no locations assigned");
     }
 
@@ -1371,7 +1295,7 @@ mod tests {
             mtime_secs: 0,
         }];
 
-        let locations = orchestrator.assign_locations(&records);
+        let locations = orchestrator.assign_locations(&records, &[Some(0)]);
         assert_eq!(locations, vec![None], "No GPS data: no locations assigned");
     }
 

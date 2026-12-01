@@ -93,7 +93,7 @@ partie date. L'heure EXIF est l'heure locale de l'appareil, ce qui suffit pour d
   au domicile.
 - Un jour compte comme « loin » au-delà de 50 km. Un trou d'un jour sans GPS entre deux jours loin est
   comblé. On garde les suites d'au moins deux jours.
-- Le nom proposé est le lieu dominant (GeoNames) avec le mois. La sortie est du TOML, rien n'est écrit.
+- Le nom proposé est le lieu dominant (GeoNames) ; le mois figure déjà dans le dossier `AAAA-MM <Nom>`. La sortie est du TOML, rien n'est écrit.
 - Domicile : position du profil, sinon lieu dominant des 60 jours précédents. La seconde option sert de
   repli, car elle se trompe après un déménagement ou de longues vacances.
 

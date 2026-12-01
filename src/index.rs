@@ -114,6 +114,11 @@ impl Index {
             .unwrap_or(false)
     }
 
+    /// Forgets the stamp of a path (file moved or removed).
+    pub fn remove_stamp(&mut self, path: &str) -> Option<FileStamp> {
+        self.stamps.remove(path)
+    }
+
     /// Returns the number of file stamps in the index.
     pub fn stamps_len(&self) -> usize {
         self.stamps.len()
@@ -187,6 +192,11 @@ impl Index {
     /// ```
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Records where a known content now lives (overwrites the previous path).
+    pub fn set_entry_path(&mut self, hash: &str, file_path: String) {
+        self.add_entry(hash.to_string(), file_path);
     }
 
     /// Returns `true` if the index contains no entries.
