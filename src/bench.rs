@@ -286,8 +286,37 @@ fn folder_key(rel: PathBuf) -> String {
         .join("/")
 }
 
+/// Chooses which sampled files are hashed within `cap` bytes, spread over
+/// the whole sample (bit-reversed order) rather than first come first served:
+/// a sorted list puts one period first, which would bias the duplicate rate.
+pub fn spread_within_cap(sizes: &[u64], cap: u64) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| (i as u32).reverse_bits());
+    let mut chosen = vec![false; sizes.len()];
+    let mut budget = cap;
+    for i in order {
+        if sizes[i] <= budget {
+            budget -= sizes[i];
+            chosen[i] = true;
+        }
+    }
+    chosen
+}
+
 /// Measures one tree. `source` is `None` for the library itself.
 fn measure(label: &str, dir: &Path, source: Option<&Source>, index: &Index, events: &Events, sample_n: usize) -> Measures {
+    measure_with_cap(label, dir, source, index, events, sample_n, HASH_CAP_BYTES)
+}
+
+fn measure_with_cap(
+    label: &str,
+    dir: &Path,
+    source: Option<&Source>,
+    index: &Index,
+    events: &Events,
+    sample_n: usize,
+    hash_cap: u64,
+) -> Measures {
     let mut m = Measures { label: label.to_string(), ..Default::default() };
     if !dir.is_dir() || fs::read_dir(dir).is_err() {
         return m;
@@ -301,9 +330,9 @@ fn measure(label: &str, dir: &Path, source: Option<&Source>, index: &Index, even
     m.sampled = sample.len();
 
     let pixel_only = source.map(|s| s.filter == Some(SourceFilter::Pixel)).unwrap_or(false);
-    let mut budget = HASH_CAP_BYTES;
+    let hashed = spread_within_cap(&sample.iter().map(|s| s.1).collect::<Vec<_>>(), hash_cap);
     let mut exif_total = 0.0;
-    for (path, size, mtime) in &sample {
+    for (k, (path, size, mtime)) in sample.iter().enumerate() {
         let unchanged = index.is_unchanged(&path.to_string_lossy(), *size, *mtime);
         if unchanged {
             m.unchanged += 1;
@@ -324,8 +353,7 @@ fn measure(label: &str, dir: &Path, source: Option<&Source>, index: &Index, even
             }
         }
         let mut duplicate = false;
-        if *size <= budget {
-            budget -= *size;
+        if hashed[k] {
             let t = Instant::now();
             if let Ok(h) = hash::hash_file(path) {
                 m.hash_secs += t.elapsed().as_secs_f64();
@@ -752,6 +780,34 @@ mod tests {
         let report = run(&s.lib, 5, false).unwrap();
         assert_eq!(report.sources[0].sampled, 5);
         assert_eq!(report.sources[0].files, 30);
+    }
+
+    #[test]
+    fn hash_budget_is_spread_over_the_sample() {
+        let chosen = spread_within_cap(&[10; 16], 40);
+        assert_eq!(chosen.iter().filter(|c| **c).count(), 4);
+        assert!(chosen[0] && chosen[8] && chosen[4] && chosen[12], "{:?}", chosen);
+    }
+
+    #[test]
+    fn duplicate_rate_is_not_biased_by_file_order() {
+        // Regression: a sorted source whose first half is already in the
+        // library used to exhaust the hash budget on that half only.
+        let sorted: Vec<String> = (0..20).map(|i| format!("PXL_20250101_{:06}000.jpg", i)).collect();
+        let refs: Vec<&str> = sorted.iter().map(String::as_str).collect();
+        let s = setup(&refs);
+        let mut index = Index::new();
+        for (i, n) in sorted.iter().enumerate() {
+            let content = format!("photo {}", i);
+            if i < 10 {
+                index.add_entry(hash::hash_bytes(content.as_bytes()).to_hex().to_string(), n.clone());
+            }
+        }
+        let src = Profile::load(&s.lib).unwrap().sources[0].clone();
+        // Budget for 8 of the 20 files (7-8 bytes each); first-come would pick 8 duplicates
+        let m = measure_with_cap("a", &s.alice, Some(&src), &index, &Events::default(), 20, 60);
+        assert_eq!(m.dup_checked, 8);
+        assert_eq!(m.duplicates, 4, "half of a spread subset, not all of the first files");
     }
 
     #[test]

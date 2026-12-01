@@ -175,9 +175,13 @@ pub fn undo(journal_path: &Path, index: &mut Index) -> io::Result<UndoReport> {
         fs::rename(&to, &from)?;
         move_index_record(index, &to, &from, &m.hash, &m.from);
         report.restored += 1;
-        // Remove the event folder if the undo emptied it
-        if let Some(parent) = to.parent() {
-            let _ = fs::remove_dir(parent);
+        // Remove the folders the undo emptied (place subfolder, event folder)
+        let mut dir = to.parent();
+        while let Some(d) = dir {
+            if d == root.as_path() || !d.starts_with(&root) || fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
         }
     }
     Ok(report)
@@ -207,7 +211,7 @@ mod tests {
         index.add_entry(h.clone(), "2025/07/Alice/A_1.jpg".into());
 
         let mut j = Journal::create(root).unwrap();
-        let m = mv("2025/07/Alice/A_1.jpg", "2025/2025-07 Sea/A_1.jpg", &h);
+        let m = mv("2025/07/Alice/A_1.jpg", "2025/2025-07 Sea/Lyon/A_1.jpg", &h);
         journaled_move(root, &mut j, &mut index, &m).unwrap();
         assert!(library::from_key(root, &m.to).exists());
         assert_eq!(index.get_entry(&h).unwrap().file_path, m.to);
@@ -215,7 +219,8 @@ mod tests {
         let report = undo(j.path(), &mut index).unwrap();
         assert_eq!(report.restored, 1);
         assert!(library::from_key(root, &m.from).exists());
-        assert!(!library::from_key(root, "2025/2025-07 Sea").exists(), "emptied event folder removed");
+        assert!(!library::from_key(root, "2025/2025-07 Sea").exists(), "emptied event and place folders removed");
+        assert!(library::from_key(root, "2025").is_dir(), "non-empty parents kept");
         assert_eq!(index.get_entry(&h).unwrap().file_path, m.from);
     }
 

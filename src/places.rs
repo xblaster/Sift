@@ -31,10 +31,15 @@ pub struct PlaceInput {
 pub fn event_places(items: &[PlaceInput], geonames: &[GeoNameEntry]) -> Vec<Option<String>> {
     let mut places: Vec<Option<String>> = vec![None; items.len()];
 
-    let points: Vec<GeoPoint> = items
+    // dbscan requires `id` == position in `points`; `item_of` maps back to items
+    let item_of: Vec<usize> = items.iter().enumerate().filter(|(_, it)| it.gps.is_some()).map(|(i, _)| i).collect();
+    let points: Vec<GeoPoint> = item_of
         .iter()
         .enumerate()
-        .filter_map(|(i, it)| it.gps.map(|(lat, lon)| GeoPoint { id: i, latitude: lat, longitude: lon }))
+        .map(|(pos, &i)| {
+            let (lat, lon) = items[i].gps.expect("filtered on gps");
+            GeoPoint { id: pos, latitude: lat, longitude: lon }
+        })
         .collect();
     if points.is_empty() {
         return places;
@@ -53,14 +58,14 @@ pub fn event_places(items: &[PlaceInput], geonames: &[GeoNameEntry]) -> Vec<Opti
         let centroid = GeoPoint { id: 0, latitude: lat / n, longitude: lon / n };
         if let Some(name) = clustering::find_closest_location(&centroid, geonames) {
             for &m in &members {
-                places[points[m].id] = Some(name.clone());
-                assigned.insert(points[m].id);
+                places[item_of[m]] = Some(name.clone());
+                assigned.insert(m);
             }
         }
     }
     for pt in &points {
         if !assigned.contains(&pt.id) {
-            places[pt.id] = clustering::find_closest_location(pt, geonames);
+            places[item_of[pt.id]] = clustering::find_closest_location(pt, geonames);
         }
     }
 
@@ -161,6 +166,22 @@ mod tests {
         assert_eq!(places[3].as_deref(), Some("Grenoble"));
         assert_eq!(places[6].as_deref(), Some("Grenoble"), "no GPS takes the day's dominant place");
         assert_eq!(places[7], None, "no GPS and no place that day: event root");
+    }
+
+    #[test]
+    fn photos_without_gps_before_geotagged_ones_do_not_break_clustering() {
+        // Regression: dbscan indexes points by id; ids must be positions in the point list
+        let mut items = vec![no_gps(9); 40];
+        items.extend([
+            at(10, 45.764, 4.835), at(10, 45.765, 4.836), at(10, 45.763, 4.834),
+            at(12, 45.188, 5.724), at(12, 45.189, 5.725), at(12, 45.187, 5.723),
+        ]);
+        items.push(no_gps(12));
+        let places = event_places(&items, &geo());
+        assert_eq!(places[40].as_deref(), Some("Lyon"));
+        assert_eq!(places[43].as_deref(), Some("Grenoble"));
+        assert_eq!(places[46].as_deref(), Some("Grenoble"));
+        assert_eq!(places[0], None);
     }
 
     #[test]

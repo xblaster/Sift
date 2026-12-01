@@ -60,7 +60,35 @@
 ## 9. Documentation et intégration
 
 - [x] 9.1 README : `import`, `index-existing`, `bench`, évènements, `suggest-events`, `undo`, changement de comportement du clustering et attribution GeoNames CC-BY 4.0 ; vérifier que chaque commande documentée s'exécute
-- [ ] 9.2 Répétition sur une copie réduite de la photothèque (quelques mois, deux personnes, un évènement) : pré-bench, amorçage, import simulé puis réel, évènement déclaré après coup, `undo` ; comparer durées réelles et estimées et consigner les chiffres
+- [x] 9.2 Répétition sur une copie réduite de la photothèque (quelques mois, deux personnes, un évènement) : pré-bench, amorçage, import simulé puis réel, évènement déclaré après coup, `undo` ; comparer durées réelles et estimées et consigner les chiffres
+
+### Répétition générale (9.2), 2026-12-01, sur le NAS (x86_64, binaire musl, cache vidé avant chaque mesure)
+
+Copie réduite : photothèque de 530 fichiers (4,8 Go, un mois déjà rangé par personne), deux sources
+copiées (992 fichiers / 10,7 Go avec filtre Pixel, dont 30 captures et montages ; 400 fichiers / 2,9 Go).
+
+| Étape | Estimé (pré-bench) | Réel |
+|---|---|---|
+| `index-existing` | ~43 s | 34,6 s (530 fichiers, 2 doublons internes) |
+| `import` (fichiers copiés) | ~818 fichiers / 7,4 Go | 818 copiés, 544 reconnus déjà présents, 30 filtrés |
+| `import` (durée) | ~4 min | 2 min 37 |
+| ré-import sans changement | — | 0,4 s, 0 copie |
+| `suggest-events` | — | 10,6 s, 1 séjour de 2 jours proposé (GPS réel) |
+| évènement déclaré après coup | `--dry-run` : 59 déplacements, aucun fichier touché | 59 déplacés en 7,4 s (2 sous-dossiers de lieu), noms et tailles inchangés |
+| `undo` | — | 59 restaurés en 6,6 s, arborescence identique à l'avant |
+
+- Le mois déjà rangé par l'ancien outil n'a produit **aucune** copie ni aucun fichier numéroté `_1`
+  (0 avant, 0 après) : ses copies sont identiques aux sources.
+- Garde : import réel de 1 362 fichiers sans rapport de bench refusé.
+- Défauts trouvés et corrigés pendant la répétition :
+  - panique de `dbscan` quand une photo sans GPS précède les photos géolocalisées (les `id`
+    doivent être des positions) ; test de non-régression ajouté ;
+  - estimation du volume à copier biaisée (budget de hachage consommé dans l'ordre alphabétique,
+    donc sur une seule période) : 417 fichiers estimés pour 818 réels ; budget désormais réparti
+    sur tout l'échantillon, 818 estimés pour 818 réels ; test ajouté ;
+  - `undo` laissait le dossier d'évènement vide : les dossiers vidés sont maintenant supprimés.
+- Constat sur la vraie photothèque (hors Sift) : une des deux personnes n'a aucun fichier rangé de
+  janvier à novembre 2025 ; le premier import réel les copiera (environ 4 000 fichiers).
 
 ## Workflow follow-up
 
