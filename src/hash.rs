@@ -30,11 +30,11 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-const BLOCK_SIZE: usize = 65536; // 64KB blocks for reading files
+const BLOCK_SIZE: usize = 262_144; // 256KB blocks for reading files over network
 
 /// Computes the Blake3 hash of a file using buffered I/O.
 ///
-/// This function reads a file in 64KB blocks and computes its Blake3 hash.
+/// This function reads a file in 256KB blocks and computes its Blake3 hash.
 /// The buffered approach is optimized for files on network shares (SMB/NFS).
 ///
 /// # Arguments
@@ -58,7 +58,7 @@ pub fn hash_file<P: AsRef<Path>>(path: P) -> io::Result<blake3::Hash> {
     let file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
 
-    let mut reader = io::BufReader::with_capacity(BLOCK_SIZE * 4, file);
+    let mut reader = io::BufReader::with_capacity(1_048_576, file);
     let mut buffer = vec![0; BLOCK_SIZE];
 
     loop {

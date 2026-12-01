@@ -77,12 +77,15 @@ fn print_progress_bar(label: &str, done: usize, total: usize, start: &Instant) {
 /// # use std::path::PathBuf;
 /// # use sift::organize::OrganizeContext;
 /// let ctx = OrganizeContext::new(
-///     PathBuf::from("/photos/source"),
-///     PathBuf::from("/photos/organized"),
+///     PathBuf::from("/source"),
+///     PathBuf::from("/dest"),
 ///     false,
-///     Some(4),
+///     None,
 ///     None,
 ///     false,
+///     false,
+///     None,
+///     None,
 /// );
 /// ```
 #[derive(Debug, Clone)]
@@ -99,23 +102,16 @@ pub struct OrganizeContext {
     pub index_path: Option<PathBuf>,
     /// Preview mode: analyze and report but never copy files or write the index
     pub dry_run: bool,
+    /// Only organize photos and videos originating from Google Pixel devices
+    pub pixel_only: bool,
+    /// Prefix to add to destination filenames
+    pub prefix: Option<String>,
+    /// Suffix to add to destination filenames before extension
+    pub suffix: Option<String>,
 }
 
 impl OrganizeContext {
     /// Creates a new OrganizeContext with the given parameters.
-    ///
-    /// # Arguments
-    ///
-    /// * `source` - Source directory path containing photos
-    /// * `destination` - Destination directory path for organized photos
-    /// * `with_clustering` - Enable geographic clustering
-    /// * `jobs` - Number of parallel workers (None for auto-detect)
-    /// * `index_path` - Custom index path (None for default `.sift_index.bin`)
-    /// * `dry_run` - Preview mode: no files copied, no index written
-    ///
-    /// # Returns
-    ///
-    /// A new OrganizeContext instance configured with the given parameters.
     pub fn new(
         source: PathBuf,
         destination: PathBuf,
@@ -123,6 +119,9 @@ impl OrganizeContext {
         jobs: Option<usize>,
         index_path: Option<PathBuf>,
         dry_run: bool,
+        pixel_only: bool,
+        prefix: Option<String>,
+        suffix: Option<String>,
     ) -> Self {
         OrganizeContext {
             source,
@@ -131,6 +130,9 @@ impl OrganizeContext {
             jobs,
             index_path,
             dry_run,
+            pixel_only,
+            prefix,
+            suffix,
         }
     }
 
@@ -185,6 +187,8 @@ enum AnalyzeOutcome {
     Record(FileRecord),
     /// Unchanged since a previous run (stamp hit): skipped without reading
     Unchanged,
+    /// Filtered out because pixel_only mode is active and file is not from a Google Pixel
+    SkippedNonPixel,
     /// Could not be analyzed
     Failed(String),
 }
@@ -201,6 +205,7 @@ enum AnalyzeOutcome {
 /// * `files_analyzed` - Files analyzed (new or modified since last run)
 /// * `files_skipped_unchanged` - Files skipped via index stamp, without any read
 /// * `files_skipped_duplicates` - Files whose identical copy already existed at destination
+/// * `files_skipped_non_pixel` - Files skipped because they are not from Google Pixel (when `--pixel` is used)
 /// * `files_organized` - Files actually copied to destination
 /// * `files_failed` - Files that encountered errors during organization
 #[derive(Debug, Default, Clone)]
@@ -213,6 +218,8 @@ pub struct OrganizeStats {
     pub files_skipped_unchanged: usize,
     /// Files skipped because an identical copy already exists at destination
     pub files_skipped_duplicates: usize,
+    /// Files skipped because not from Google Pixel
+    pub files_skipped_non_pixel: usize,
     /// Files successfully organized
     pub files_organized: usize,
     /// Files that failed
@@ -260,6 +267,9 @@ impl Orchestrator {
     ///     None,
     ///     None,
     ///     false,
+    ///     false,
+    ///     None,
+    ///     None,
     /// );
     /// let orchestrator = Orchestrator::new(ctx);
     /// // Can now call orchestrator.run()
@@ -320,7 +330,7 @@ impl Orchestrator {
             if self.context.with_clustering { " + GPS" } else { "" },
         );
         let analyze_start = Instant::now();
-        let (records, analyze_errors, skipped_unchanged) = match self.context.jobs {
+        let (records, analyze_errors, skipped_unchanged, skipped_non_pixel) = match self.context.jobs {
             Some(n) => {
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(n)
@@ -332,13 +342,15 @@ impl Orchestrator {
         };
         self.stats.files_analyzed = records.len();
         self.stats.files_skipped_unchanged = skipped_unchanged;
+        self.stats.files_skipped_non_pixel = skipped_non_pixel;
         self.stats.files_failed += analyze_errors.len();
         self.errors.extend(analyze_errors);
         eprintln!(
-            "Analyzed {} new/modified files in {:.1}s ({} unchanged, skipped without reading)",
+            "Analyzed {} new/modified files in {:.1}s ({} unchanged, {} non-Pixel skipped)",
             records.len(),
             analyze_start.elapsed().as_secs_f64(),
             skipped_unchanged,
+            skipped_non_pixel,
         );
 
         // Stage 4: Assign geographic cluster locations
@@ -407,6 +419,12 @@ impl Orchestrator {
             "Skipped - identical copy already at destination: {}",
             self.stats.files_skipped_duplicates
         );
+        if self.context.pixel_only {
+            eprintln!(
+                "Skipped - not from Google Pixel: {}",
+                self.stats.files_skipped_non_pixel
+            );
+        }
         eprintln!("Failed: {}", self.stats.files_failed);
 
         let retried = crate::network_io::retried_operations_count();
@@ -457,13 +475,27 @@ impl Orchestrator {
     /// If the destination directory lives inside the source tree, it is
     /// excluded so already-organized photos are not rescanned.
     ///
+    /// Supported photo file extensions.
+    pub const PHOTO_EXTENSIONS: &'static [&'static str] = &["jpg", "jpeg", "png", "tiff", "raw", "heic"];
+    /// Supported video file extensions.
+    pub const VIDEO_EXTENSIONS: &'static [&'static str] = &["mp4", "mov", "m4v", "mkv", "avi", "webm"];
+
+    /// Recursively scans the source directory for photo and video files.
+    ///
+    /// Uses `walkdir` to traverse the full directory tree, which is the common
+    /// layout on network shares (e.g. `\\nas\photos\2023\...`). Unreadable
+    /// entries (permissions, transient network errors) are reported as warnings
+    /// and skipped rather than aborting the whole scan.
+    ///
+    /// If the destination directory lives inside the source tree, it is
+    /// excluded so already-organized photos are not rescanned.
+    ///
     /// # Symlink Behavior
     ///
     /// Symbolic links are not followed, which prevents infinite loops from
     /// circular symlink references on network shares.
     fn scan_source(&self) -> io::Result<Vec<PathBuf>> {
         let mut files = Vec::new();
-        let photo_extensions = ["jpg", "jpeg", "png", "tiff", "raw", "heic"];
         let destination = self.context.destination.as_path();
 
         for entry in walkdir::WalkDir::new(&self.context.source) {
@@ -483,7 +515,8 @@ impl Orchestrator {
             if entry.file_type().is_file()
                 && let Some(ext) = path.extension() {
                     let ext_lower = ext.to_string_lossy().to_lowercase();
-                    if photo_extensions.contains(&ext_lower.as_str()) {
+                    let ext_str = ext_lower.as_str();
+                    if Self::PHOTO_EXTENSIONS.contains(&ext_str) || Self::VIDEO_EXTENSIONS.contains(&ext_str) {
                         files.push(path.to_path_buf());
                     }
                 }
@@ -497,12 +530,17 @@ impl Orchestrator {
     /// This is the optimistic fast path: no file content is hashed here.
     /// Per file, the cost is one `stat` call, plus one EXIF header read for
     /// new or modified files. Files whose size and mtime match their index
+    /// Analyzes files: stat, stamp check, pixel check, and quick EXIF extraction.
+    ///
+    /// This is the optimistic fast path: no file content is hashed here.
+    /// Per file, the cost is one `stat` call, plus one EXIF header read for
+    /// new or modified files. Files whose size and mtime match their index
     /// stamp are skipped without any read at all.
     ///
     /// # Returns
     ///
-    /// A tuple of (records to organize, error messages, unchanged-skip count).
-    fn analyze_files(&self, files: &[PathBuf], index: &Index) -> (Vec<FileRecord>, Vec<String>, usize) {
+    /// A tuple of (records to organize, error messages, unchanged-skip count, non-pixel-skip count).
+    fn analyze_files(&self, files: &[PathBuf], index: &Index) -> (Vec<FileRecord>, Vec<String>, usize, usize) {
         let total = files.len();
         let progress = AtomicUsize::new(0);
         // Print at most every `step` files so huge runs stay readable
@@ -526,14 +564,16 @@ impl Orchestrator {
         let mut records = Vec::new();
         let mut errors = Vec::new();
         let mut skipped_unchanged = 0;
+        let mut skipped_non_pixel = 0;
         for outcome in results {
             match outcome {
                 AnalyzeOutcome::Record(record) => records.push(record),
                 AnalyzeOutcome::Unchanged => skipped_unchanged += 1,
+                AnalyzeOutcome::SkippedNonPixel => skipped_non_pixel += 1,
                 AnalyzeOutcome::Failed(e) => errors.push(e),
             }
         }
-        (records, errors, skipped_unchanged)
+        (records, errors, skipped_unchanged, skipped_non_pixel)
     }
 
     /// Analyzes a single source file.
@@ -561,28 +601,66 @@ impl Orchestrator {
             return AnalyzeOutcome::Unchanged;
         }
 
-        // Single EXIF parse for date + GPS (header read only)
-        let quick = metadata::extract_exif_quick(path, self.context.with_clustering);
-        let date = quick
-            .date
-            .or_else(|| {
-                path.file_name()
-                    .and_then(|f| f.to_str())
-                    .and_then(metadata::extract_date_from_filename)
-            })
-            // Reuse the mtime from the stat above: no extra filesystem call
-            .or_else(|| {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let is_video = Self::VIDEO_EXTENSIONS.contains(&ext.as_str());
+
+        // Fast-path: Check filename for date first (avoids remote file read entirely)
+        let filename_date = path.file_name()
+            .and_then(|f| f.to_str())
+            .and_then(metadata::extract_date_from_filename);
+
+        // Pixel-only mode filter
+        if self.context.pixel_only {
+            let is_pixel_by_name = path.file_name()
+                .and_then(|f| f.to_str())
+                .map(metadata::is_pixel_filename)
+                .unwrap_or(false);
+
+            if !is_pixel_by_name {
+                // If it's a video not named PXL_, skip it
+                if is_video {
+                    return AnalyzeOutcome::SkippedNonPixel;
+                }
+                // If it's a photo, verify EXIF Make/Model
+                if !metadata::is_google_pixel(path) {
+                    return AnalyzeOutcome::SkippedNonPixel;
+                }
+            }
+        }
+
+        let (date, location) = if !self.context.with_clustering && filename_date.is_some() {
+            // Fast path: date found from filename and clustering not requested
+            (filename_date, None)
+        } else if is_video {
+            // Video file: date from filename or mtime
+            let date = filename_date.or_else(|| {
                 modified.map(|t| {
                     chrono::DateTime::<chrono::Local>::from(t)
                         .naive_local()
                         .date()
                 })
             });
+            (date, None)
+        } else {
+            // Photo requiring EXIF (for GPS clustering or date fallback)
+            let quick = metadata::extract_exif_quick(path, self.context.with_clustering);
+            let date = quick
+                .date
+                .or(filename_date)
+                .or_else(|| {
+                    modified.map(|t| {
+                        chrono::DateTime::<chrono::Local>::from(t)
+                            .naive_local()
+                            .date()
+                    })
+                });
+            (date, quick.gps)
+        };
 
         AnalyzeOutcome::Record(FileRecord {
             path: path.clone(),
             date,
-            location: quick.gps,
+            location,
             size,
             mtime_secs,
         })
@@ -593,7 +671,11 @@ impl Orchestrator {
     /// Runs DBSCAN over the records that have GPS coordinates, then reverse
     /// geocodes each cluster's centroid against the embedded GeoNames database.
     /// Records without GPS data or outside any cluster get `None` and fall back
-    /// to plain chronological organization.
+    /// Assigns a cluster location name to each record when clustering is enabled.
+    ///
+    /// 1. Runs DBSCAN over records with GPS coordinates to find spatial clusters.
+    /// 2. Reverse geocodes cluster centroids and isolated GPS points against the 34,000+ GeoNames database.
+    /// 3. Videos and non-GPS photos taken on the same day inherit the dominant location of that day.
     fn assign_locations(&self, records: &[FileRecord]) -> Vec<Option<String>> {
         let mut locations = vec![None; records.len()];
         if !self.context.with_clustering {
@@ -619,8 +701,10 @@ impl Orchestrator {
         }
 
         eprintln!("Clustering {} photos with GPS coordinates...", points.len());
-        let clusters = clustering::dbscan(&points, CLUSTER_EPS_KM, CLUSTER_MIN_POINTS);
         let geonames_db = geonames::load_geonames();
+        let clusters = clustering::dbscan(&points, CLUSTER_EPS_KM, CLUSTER_MIN_POINTS);
+
+        let mut assigned_point_ids = std::collections::HashSet::new();
 
         for (cluster_id, member_indices) in clusters {
             // Reverse geocode the cluster centroid
@@ -637,9 +721,51 @@ impl Orchestrator {
             if let Some(name) = clustering::find_closest_location(&centroid, &geonames_db) {
                 eprintln!("Cluster {}: {} ({} photos)", cluster_id, name, member_indices.len());
                 for &point_index in &member_indices {
-                    locations[points[point_index].id] = Some(name.clone());
+                    let record_id = points[point_index].id;
+                    locations[record_id] = Some(name.clone());
+                    assigned_point_ids.insert(record_id);
                 }
             }
+        }
+
+        // Isolated GPS points (outside multi-photo DBSCAN clusters): assign nearest city directly
+        for pt in &points {
+            if !assigned_point_ids.contains(&pt.id) {
+                if let Some(name) = clustering::find_closest_location(pt, &geonames_db) {
+                    locations[pt.id] = Some(name);
+                }
+            }
+        }
+
+        // Temporal inheritance for videos and non-GPS photos taken on the same vacation day
+        let mut date_to_location_counts: std::collections::HashMap<NaiveDate, std::collections::HashMap<String, usize>> = std::collections::HashMap::new();
+        for (i, record) in records.iter().enumerate() {
+            if let (Some(date), Some(loc)) = (record.date, &locations[i]) {
+                *date_to_location_counts.entry(date).or_default().entry(loc.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let date_to_dominant_location: std::collections::HashMap<NaiveDate, String> = date_to_location_counts
+            .into_iter()
+            .filter_map(|(date, counts)| {
+                counts.into_iter().max_by_key(|(_, count)| *count).map(|(loc, _)| (date, loc))
+            })
+            .collect();
+
+        let mut inherited_count = 0;
+        for (i, record) in records.iter().enumerate() {
+            if locations[i].is_none() {
+                if let Some(date) = record.date {
+                    if let Some(loc) = date_to_dominant_location.get(&date) {
+                        locations[i] = Some(loc.clone());
+                        inherited_count += 1;
+                    }
+                }
+            }
+        }
+
+        if inherited_count > 0 {
+            eprintln!("Assigned location to {} videos/photos from daily cluster", inherited_count);
         }
 
         locations
@@ -657,17 +783,45 @@ impl Orchestrator {
             )
         })?;
 
+        let mut custom_name_str = None;
+        if self.context.prefix.is_some() || self.context.suffix.is_some() {
+            let stem = record.path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let ext = record.path.extension().and_then(|e| e.to_str());
+
+            let mut new_stem = stem.to_string();
+            if let Some(ref p) = self.context.prefix {
+                if !new_stem.starts_with(p) {
+                    new_stem = format!("{}{}", p, new_stem);
+                }
+            }
+            if let Some(ref s) = self.context.suffix {
+                if !new_stem.ends_with(s) {
+                    new_stem = format!("{}{}", new_stem, s);
+                }
+            }
+
+            let final_name = match ext {
+                Some(e) => format!("{}.{}", new_stem, e),
+                None => new_stem,
+            };
+            custom_name_str = Some(final_name);
+        }
+
+        let custom_os_str = custom_name_str.as_ref().map(std::ffi::OsStr::new);
+
         match location {
-            Some(location_name) => organization::organize_by_date_and_location(
+            Some(location_name) => organization::organize_by_date_and_location_with_custom_name(
                 record.path.as_path(),
                 self.context.destination.as_path(),
                 date,
                 location_name,
+                custom_os_str,
             ),
-            None => organization::organize_by_date(
+            None => organization::organize_by_date_with_custom_name(
                 record.path.as_path(),
                 self.context.destination.as_path(),
                 date,
+                custom_os_str,
             ),
         }
     }
@@ -689,6 +843,9 @@ mod tests {
             Some(4),
             None,
             false,
+            false,
+            Some("G_".to_string()),
+            Some("_tag".to_string()),
         );
 
         assert_eq!(ctx.source, PathBuf::from("/source"));
@@ -696,6 +853,9 @@ mod tests {
         assert!(!ctx.with_clustering);
         assert_eq!(ctx.jobs, Some(4));
         assert!(!ctx.dry_run);
+        assert!(!ctx.pixel_only);
+        assert_eq!(ctx.prefix, Some("G_".to_string()));
+        assert_eq!(ctx.suffix, Some("_tag".to_string()));
     }
 
     #[test]
@@ -707,6 +867,9 @@ mod tests {
             None,
             None,
             false,
+            false,
+            None,
+            None,
         );
 
         let index_path = ctx.get_index_path();
@@ -723,6 +886,9 @@ mod tests {
             None,
             Some(custom_path.clone()),
             false,
+            false,
+            None,
+            None,
         );
 
         let index_path = ctx.get_index_path();
@@ -799,6 +965,9 @@ mod tests {
             None,
             None,
             false,
+            false,
+            None,
+            None,
         );
 
         let orchestrator = Orchestrator::new(ctx);
@@ -826,6 +995,9 @@ mod tests {
             None,
             None,
             false,
+            false,
+            None,
+            None,
         );
 
         let orchestrator = Orchestrator::new(ctx);
@@ -844,6 +1016,9 @@ mod tests {
             None,
             None,
             false,
+            false,
+            None,
+            None,
         );
 
         let orchestrator = Orchestrator::new(ctx.clone());
@@ -862,6 +1037,9 @@ mod tests {
             Some(8),
             Some(PathBuf::from("/custom/index.bin")),
             true,
+            false,
+            Some("G_".to_string()),
+            Some("_tag".to_string()),
         );
 
         let cloned = ctx.clone();
@@ -872,6 +1050,9 @@ mod tests {
         assert_eq!(ctx.jobs, cloned.jobs);
         assert_eq!(ctx.index_path, cloned.index_path);
         assert_eq!(ctx.dry_run, cloned.dry_run);
+        assert_eq!(ctx.pixel_only, cloned.pixel_only);
+        assert_eq!(ctx.prefix, cloned.prefix);
+        assert_eq!(ctx.suffix, cloned.suffix);
     }
 
     #[test]
@@ -895,6 +1076,7 @@ mod tests {
             files_analyzed: 48,
             files_skipped_unchanged: 0,
             files_skipped_duplicates: 2,
+            files_skipped_non_pixel: 0,
             files_organized: 46,
             files_failed: 2,
         };
@@ -912,6 +1094,9 @@ mod tests {
             None,
             None,
             dry_run,
+            false,
+            None,
+            None,
         )
     }
 
@@ -955,6 +1140,9 @@ mod tests {
             None,
             None,
             false,
+            false,
+            None,
+            None,
         );
         let orchestrator = Orchestrator::new(ctx);
         let files = orchestrator.scan_source()?;
@@ -1112,6 +1300,9 @@ mod tests {
             Some(1),
             None,
             false,
+            false,
+            None,
+            None,
         );
         let mut orchestrator = Orchestrator::new(ctx);
         let stats = orchestrator.run()?;
@@ -1149,6 +1340,9 @@ mod tests {
             None,
             None,
             false,
+            false,
+            None,
+            None,
         );
         let orchestrator = Orchestrator::new(ctx);
 
@@ -1165,6 +1359,68 @@ mod tests {
     }
 
     #[test]
+    fn test_run_pixel_only_filters_non_pixel() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dest = TempDir::new()?;
+
+        // Pixel photo and video (PXL_ prefix)
+        fs::write(temp.path().join("PXL_20230615_120000.jpg"), "pixel photo")?;
+        fs::write(temp.path().join("PXL_20230615_130000.TS.mp4"), "pixel video")?;
+
+        // Non-Pixel files (screenshot, third party)
+        fs::write(temp.path().join("Screenshot_20230615-100000.png"), "screenshot")?;
+        fs::write(temp.path().join("video_other_20230615.mp4"), "other video")?;
+
+        let ctx = OrganizeContext::new(
+            temp.path().to_path_buf(),
+            dest.path().to_path_buf(),
+            false,
+            None,
+            None,
+            false,
+            true, // pixel_only active!
+            None,
+            None,
+        );
+
+        let mut orchestrator = Orchestrator::new(ctx);
+        let stats = orchestrator.run()?;
+
+        assert_eq!(stats.files_scanned, 4);
+        assert_eq!(stats.files_organized, 2, "Only 2 Google Pixel files should be organized");
+        assert_eq!(stats.files_skipped_non_pixel, 2, "2 non-Pixel files should be skipped");
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_with_prefix_and_suffix() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dest = TempDir::new()?;
+
+        fs::write(temp.path().join("PXL_20230615_120000.jpg"), "photo A")?;
+
+        let ctx = OrganizeContext::new(
+            temp.path().to_path_buf(),
+            dest.path().to_path_buf(),
+            false,
+            None,
+            None,
+            false,
+            false,
+            Some("G_".to_string()),
+            Some("_tagged".to_string()),
+        );
+
+        let mut orchestrator = Orchestrator::new(ctx);
+        let stats = orchestrator.run()?;
+
+        assert_eq!(stats.files_organized, 1);
+        let expected = dest.path().join("2023/06/15/G_PXL_20230615_120000_tagged.jpg");
+        assert!(expected.exists(), "File should have G_ prefix and _tagged suffix");
+        Ok(())
+    }
+
+    #[test]
     fn test_analyze_files_reports_failures() {
         let temp = TempDir::new().unwrap();
         let dest = TempDir::new().unwrap();
@@ -1175,10 +1431,11 @@ mod tests {
         let missing = temp.path().join("missing.jpg");
 
         let index = Index::new();
-        let (records, errors, skipped) = orchestrator.analyze_files(&[existing, missing], &index);
+        let (records, errors, skipped, skipped_pixel) = orchestrator.analyze_files(&[existing, missing], &index);
         assert_eq!(records.len(), 1, "Readable file must be analyzed");
         assert_eq!(errors.len(), 1, "Missing file must be counted as a failure");
         assert_eq!(skipped, 0);
+        assert_eq!(skipped_pixel, 0);
     }
 
     #[test]
@@ -1200,10 +1457,11 @@ mod tests {
         let mut index = Index::new();
         index.add_stamp(file.to_string_lossy().to_string(), meta.len(), mtime_secs);
 
-        let (records, errors, skipped) = orchestrator.analyze_files(&[file], &index);
+        let (records, errors, skipped, skipped_pixel) = orchestrator.analyze_files(&[file], &index);
         assert_eq!(records.len(), 0, "Stamped unchanged file must not be analyzed");
         assert_eq!(errors.len(), 0);
         assert_eq!(skipped, 1);
+        assert_eq!(skipped_pixel, 0);
         Ok(())
     }
 }

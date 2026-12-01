@@ -42,13 +42,46 @@ pub struct PhotoMetadata {
 ///
 /// # Returns
 ///
+/// Reads EXIF data by prefetching up to 128KB in a single I/O read.
+///
+/// Parsing from a local memory cursor eliminates back-and-forth network seeks
+/// over SMB/NFS storage shares.
+fn read_exif_buffered<P: AsRef<Path>>(path: P) -> Option<exif::Exif> {
+    use std::io::Read;
+    let mut file = fs::File::open(path.as_ref()).ok()?;
+    let mut header = vec![0u8; 131_072]; // 128 KB
+    let n = file.read(&mut header).ok()?;
+    header.truncate(n);
+
+    let mut cursor = io::Cursor::new(&header);
+    if let Ok(exif) = exif::Reader::new().read_from_container(&mut cursor) {
+        return Some(exif);
+    }
+
+    // Fallback: if header was truncated at 128KB, try streaming BufReader
+    if n == 131_072 {
+        let file = fs::File::open(path.as_ref()).ok()?;
+        let mut reader = io::BufReader::with_capacity(65_536, file);
+        return exif::Reader::new().read_from_container(&mut reader).ok();
+    }
+
+    None
+}
+
+/// Extracts the date taken from a photo file's EXIF data.
+///
+/// Priority is given to the `DateTimeOriginal` tag.
+///
+/// # Arguments
+///
+/// * `path` - Path to the photo file
+///
+/// # Returns
+///
 /// * `Some(NaiveDate)` - The extracted date if found and valid
 /// * `None` - If EXIF data is missing or doesn't contain a valid date
 pub fn extract_exif_date<P: AsRef<Path>>(path: P) -> Option<NaiveDate> {
-    let file = fs::File::open(path).ok()?;
-    let mut reader = io::BufReader::new(file);
-    let exifreader = exif::Reader::new();
-    let exif = exifreader.read_from_container(&mut reader).ok()?;
+    let exif = read_exif_buffered(path)?;
     date_from_exif(&exif)
 }
 
@@ -63,9 +96,11 @@ pub struct QuickExif {
     pub date: Option<NaiveDate>,
     /// GPS coordinates in decimal degrees, if present and valid
     pub gps: Option<(f64, f64)>,
+    /// Whether EXIF indicates a Google Pixel camera device
+    pub is_pixel: bool,
 }
 
-/// Extracts date and (optionally) GPS from a photo in a single EXIF parse.
+/// Extracts date, GPS, and Pixel camera tag from a photo in a single EXIF parse.
 ///
 /// The EXIF reader only consumes the metadata segment at the start of the
 /// file, so this never reads the full image content. All failures (missing
@@ -78,11 +113,7 @@ pub struct QuickExif {
 pub fn extract_exif_quick<P: AsRef<Path>>(path: P, with_gps: bool) -> QuickExif {
     let mut quick = QuickExif::default();
 
-    let Ok(file) = fs::File::open(path) else {
-        return quick;
-    };
-    let mut reader = io::BufReader::new(file);
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
+    let Some(exif) = read_exif_buffered(path) else {
         return quick;
     };
 
@@ -90,7 +121,44 @@ pub fn extract_exif_quick<P: AsRef<Path>>(path: P, with_gps: bool) -> QuickExif 
     if with_gps {
         quick.gps = gps_from_exif(&exif);
     }
+    quick.is_pixel = is_pixel_from_exif(&exif);
     quick
+}
+
+/// Checks if EXIF data indicates a Google Pixel device (Make = Google or Model contains Pixel).
+pub fn is_pixel_from_exif(exif: &exif::Exif) -> bool {
+    let is_google_make = exif
+        .get_field(Tag::Make, In::PRIMARY)
+        .map(|f| f.display_value().to_string().to_lowercase().contains("google"))
+        .unwrap_or(false);
+    let is_pixel_model = exif
+        .get_field(Tag::Model, In::PRIMARY)
+        .map(|f| f.display_value().to_string().to_lowercase().contains("pixel"))
+        .unwrap_or(false);
+    is_google_make || is_pixel_model
+}
+
+/// Returns true if a filename matches Google Pixel standard naming conventions.
+///
+/// Google Camera saves photos and videos with `PXL_` or `MVIMG_` prefix.
+pub fn is_pixel_filename(filename: &str) -> bool {
+    filename.starts_with("PXL_") || filename.starts_with("MVIMG_")
+}
+
+/// Checks if a file originates from a Google Pixel device via filename or EXIF.
+pub fn is_google_pixel<P: AsRef<Path>>(path: P) -> bool {
+    let path_ref = path.as_ref();
+    if let Some(name) = path_ref.file_name().and_then(|f| f.to_str()) {
+        if is_pixel_filename(name) {
+            return true;
+        }
+    }
+
+    if let Some(exif) = read_exif_buffered(path_ref) {
+        return is_pixel_from_exif(&exif);
+    }
+
+    false
 }
 
 /// Reads `DateTimeOriginal` from an already-parsed EXIF block.
@@ -143,9 +211,7 @@ pub fn dms_to_decimal(degrees: f64, minutes: f64, seconds: f64, negative: bool) 
 /// * `Some((lat, lon))` - Decimal degrees; negative for south/west
 /// * `None` - If GPS data is missing or invalid
 pub fn extract_gps<P: AsRef<Path>>(path: P) -> Option<(f64, f64)> {
-    let file = fs::File::open(path).ok()?;
-    let mut reader = io::BufReader::new(file);
-    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+    let exif = read_exif_buffered(path)?;
     gps_from_exif(&exif)
 }
 
@@ -281,10 +347,13 @@ pub fn build_chronological_path(date: NaiveDate) -> String {
     )
 }
 
-/// Extracts the date from a filename using YYYYMMDD pattern.
+/// Extracts the date from a filename using YYYYMMDD, YYYY-MM-DD, or YYYY_MM_DD patterns.
 ///
-/// Attempts to parse a filename for a date in YYYYMMDD format.
-/// For example, "IMG_20240211.jpg" would return 2024-02-11.
+/// Attempts to parse a filename for a date.
+/// For example:
+/// - "IMG_20240211_001.jpg" -> 2024-02-11
+/// - "Screenshot_2024-02-11-103000.png" -> 2024-02-11
+/// - "VID_2024_02_11_120000.mp4" -> 2024-02-11
 ///
 /// # Arguments
 ///
@@ -292,27 +361,53 @@ pub fn build_chronological_path(date: NaiveDate) -> String {
 ///
 /// # Returns
 ///
-/// * `Some(NaiveDate)` - If a valid YYYYMMDD pattern is found
+/// * `Some(NaiveDate)` - If a valid date pattern is found
 /// * `None` - If no valid date pattern is found
-///
-/// # Examples
-///
-/// ```
-/// # use sift::metadata;
-/// let date = metadata::extract_date_from_filename("IMG_20240211_001.jpg");
-/// assert!(date.is_some());
-/// ```
 pub fn extract_date_from_filename(filename: &str) -> Option<NaiveDate> {
-    // Look for YYYYMMDD pattern in filename
-    for i in 0..filename.len().saturating_sub(7) {
-        if let Ok(date_str) = &filename[i..i + 8].parse::<String>()
-            && date_str.chars().all(|c| c.is_ascii_digit())
-                && let Ok(year) = date_str[0..4].parse::<i32>()
-                    && let Ok(month) = date_str[4..6].parse::<u32>()
-                        && let Ok(day) = date_str[6..8].parse::<u32>()
-                            && (2000..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
-                                return NaiveDate::from_ymd_opt(year, month, day);
-                            }
+    let bytes = filename.as_bytes();
+
+    // 1. Look for delimited YYYY-MM-DD or YYYY_MM_DD pattern (10 chars)
+    if bytes.len() >= 10 {
+        for i in 0..=bytes.len() - 10 {
+            let sep1 = bytes[i + 4];
+            let sep2 = bytes[i + 7];
+            if (sep1 == b'-' || sep1 == b'_') && sep1 == sep2
+                && bytes[i..i + 4].iter().all(|b| b.is_ascii_digit())
+                && bytes[i + 5..i + 7].iter().all(|b| b.is_ascii_digit())
+                && bytes[i + 8..i + 10].iter().all(|b| b.is_ascii_digit())
+            {
+                if let (Ok(year), Ok(month), Ok(day)) = (
+                    std::str::from_utf8(&bytes[i..i + 4]).unwrap_or("").parse::<i32>(),
+                    std::str::from_utf8(&bytes[i + 5..i + 7]).unwrap_or("").parse::<u32>(),
+                    std::str::from_utf8(&bytes[i + 8..i + 10]).unwrap_or("").parse::<u32>(),
+                ) {
+                    if (2000..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+                        if let Some(d) = NaiveDate::from_ymd_opt(year, month, day) {
+                            return Some(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Look for continuous YYYYMMDD pattern in filename (8 chars)
+    if bytes.len() >= 8 {
+        for i in 0..=bytes.len() - 8 {
+            if bytes[i..i + 8].iter().all(|b| b.is_ascii_digit()) {
+                if let (Ok(year), Ok(month), Ok(day)) = (
+                    std::str::from_utf8(&bytes[i..i + 4]).unwrap_or("").parse::<i32>(),
+                    std::str::from_utf8(&bytes[i + 4..i + 6]).unwrap_or("").parse::<u32>(),
+                    std::str::from_utf8(&bytes[i + 6..i + 8]).unwrap_or("").parse::<u32>(),
+                ) {
+                    if (2000..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+                        if let Some(d) = NaiveDate::from_ymd_opt(year, month, day) {
+                            return Some(d);
+                        }
+                    }
+                }
+            }
+        }
     }
     None
 }
@@ -487,9 +582,15 @@ mod tests {
         assert!(extract_date_from_filename("photo_20200101.jpg").is_some());
         assert!(extract_date_from_filename("IMG_20231231_123.raw").is_some());
         assert!(extract_date_from_filename("20240615_test.png").is_some());
+        assert!(extract_date_from_filename("Screenshot_2024-02-11-103000.png").is_some());
+        assert!(extract_date_from_filename("VID_2024_02_11_120000.mp4").is_some());
         assert_eq!(
             extract_date_from_filename("20240211.jpg"),
             Some(NaiveDate::from_ymd_opt(2024, 2, 11).unwrap())
+        );
+        assert_eq!(
+            extract_date_from_filename("photo_2023-10-15_test.jpg"),
+            Some(NaiveDate::from_ymd_opt(2023, 10, 15).unwrap())
         );
     }
 

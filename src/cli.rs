@@ -82,6 +82,18 @@ pub enum Commands {
         /// Preview changes without copying files
         #[arg(short, long)]
         dry_run: bool,
+
+        /// Only organize photos and videos from Google Pixel devices (PXL_ prefix or Google/Pixel EXIF)
+        #[arg(long, aliases = ["pixel", "pixel-only"])]
+        pixel_only: bool,
+
+        /// Add a prefix to destination filenames (e.g. "G_" or "P_")
+        #[arg(long)]
+        prefix: Option<String>,
+
+        /// Add a suffix to destination filenames before extension (e.g. " G", " P", "_G")
+        #[arg(long)]
+        suffix: Option<String>,
     },
 
     /// Hash a file or directory
@@ -174,6 +186,9 @@ mod tests {
                 jobs,
                 index,
                 dry_run,
+                pixel_only,
+                prefix,
+                suffix,
             } => {
                 assert_eq!(source.to_str().unwrap(), "/source");
                 assert_eq!(destination.to_str().unwrap(), "/dest");
@@ -181,6 +196,9 @@ mod tests {
                 assert!(jobs.is_none());
                 assert!(index.is_none());
                 assert!(!dry_run);
+                assert!(!pixel_only);
+                assert!(prefix.is_none());
+                assert!(suffix.is_none());
             }
             _ => panic!("Expected Organize command"),
         }
@@ -354,6 +372,9 @@ mod tests {
                 jobs,
                 index,
                 dry_run,
+                pixel_only,
+                prefix,
+                suffix,
             } => {
                 assert_eq!(source.to_str().unwrap(), "/src");
                 assert_eq!(destination.to_str().unwrap(), "/dst");
@@ -361,6 +382,36 @@ mod tests {
                 assert_eq!(jobs, Some(4));
                 assert_eq!(index.as_ref().unwrap().to_str().unwrap(), "my_index.bin");
                 assert!(dry_run);
+                assert!(!pixel_only);
+                assert!(prefix.is_none());
+                assert!(suffix.is_none());
+            }
+            _ => panic!("Expected Organize command"),
+        }
+    }
+
+    #[test]
+    fn test_organize_prefix_and_suffix_flags() {
+        let args = vec!["sift", "organize", "/source", "/dest", "--prefix", "G_", "--suffix", " G"];
+        let cli = Cli::try_parse_from(args).unwrap();
+
+        match cli.command {
+            Commands::Organize { prefix, suffix, .. } => {
+                assert_eq!(prefix, Some("G_".to_string()));
+                assert_eq!(suffix, Some(" G".to_string()));
+            }
+            _ => panic!("Expected Organize command"),
+        }
+    }
+
+    #[test]
+    fn test_organize_pixel_flag() {
+        let args = vec!["sift", "organize", "/source", "/dest", "--pixel"];
+        let cli = Cli::try_parse_from(args).unwrap();
+
+        match cli.command {
+            Commands::Organize { pixel_only, .. } => {
+                assert!(pixel_only);
             }
             _ => panic!("Expected Organize command"),
         }

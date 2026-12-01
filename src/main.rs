@@ -57,6 +57,7 @@ pub mod cli;
 pub mod organize;
 
 use std::error::Error;
+use std::path::PathBuf;
 use cli::{Cli, Commands};
 use organize::{OrganizeContext, Orchestrator};
 
@@ -75,8 +76,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             jobs,
             index,
             dry_run,
+            pixel_only,
+            prefix,
+            suffix,
         } => {
-            let ctx = OrganizeContext::new(source, destination, with_clustering, jobs, index, dry_run);
+            let ctx = OrganizeContext::new(
+                source,
+                destination,
+                with_clustering,
+                jobs,
+                index,
+                dry_run,
+                pixel_only,
+                prefix,
+                suffix,
+            );
             let mut orchestrator = Orchestrator::new(ctx);
             orchestrator.run()?;
         }
@@ -134,26 +148,42 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
 
         Commands::Cluster { source, details } => {
+            use rayon::prelude::*;
             eprintln!("Scanning for photos in {:?}...", source);
-            let photo_extensions = ["jpg", "jpeg", "png", "tiff", "raw", "heic"];
-            let mut points = Vec::new();
-            let mut paths = Vec::new();
+            let photo_extensions = organize::Orchestrator::PHOTO_EXTENSIONS;
+            let mut photo_paths = Vec::new();
 
             for entry in walkdir::WalkDir::new(&source).into_iter().filter_map(|e| e.ok()) {
                 if entry.file_type().is_file() {
                     let path = entry.path();
                     if let Some(ext) = path.extension() {
                         let ext_lower = ext.to_string_lossy().to_lowercase();
-                        if photo_extensions.contains(&ext_lower.as_str())
-                            && let Some((lat, lon)) = metadata::extract_exif_quick(path, true).gps {
-                                points.push(clustering::GeoPoint {
-                                    id: points.len(),
-                                    latitude: lat,
-                                    longitude: lon,
-                                });
-                                paths.push(path.to_path_buf());
-                            }
+                        if photo_extensions.contains(&ext_lower.as_str()) {
+                            photo_paths.push(path.to_path_buf());
+                        }
                     }
+                }
+            }
+
+            eprintln!("Checking EXIF GPS in {} photos...", photo_paths.len());
+            let results: Vec<(PathBuf, Option<(f64, f64)>)> = photo_paths
+                .into_par_iter()
+                .map(|p| {
+                    let gps = metadata::extract_exif_quick(&p, true).gps;
+                    (p, gps)
+                })
+                .collect();
+
+            let mut points = Vec::new();
+            let mut paths = Vec::new();
+            for (p, gps) in results {
+                if let Some((lat, lon)) = gps {
+                    points.push(clustering::GeoPoint {
+                        id: points.len(),
+                        latitude: lat,
+                        longitude: lon,
+                    });
+                    paths.push(p);
                 }
             }
 

@@ -62,14 +62,42 @@ fn resolve_destination(
     dest_dir: &Path,
     file_name: &OsStr,
 ) -> io::Result<(PathBuf, bool)> {
-    let candidate = dest_dir.join(file_name);
-    if !candidate.exists() {
-        return Ok((candidate, false));
+    let source_meta = std::fs::metadata(source)?;
+    let source_len = source_meta.len();
+    let mut cached_source_hash: Option<blake3::Hash> = None;
+
+    // 1. Content-based duplicate detection in dest_dir:
+    // Check if any existing file in dest_dir has the exact same content (even under a different name)
+    if dest_dir.exists() {
+        if let Ok(entries) = std::fs::read_dir(dest_dir) {
+            for entry in entries.flatten() {
+                if let Ok(entry_meta) = entry.metadata() {
+                    if entry_meta.is_file() && entry_meta.len() == source_len {
+                        let cand_path = entry.path();
+                        let sh = match cached_source_hash {
+                            Some(h) => h,
+                            None => {
+                                let h = hash::hash_file(source)?;
+                                cached_source_hash = Some(h);
+                                h
+                            }
+                        };
+                        if let Ok(cand_hash) = hash::hash_file(&cand_path) {
+                            if cand_hash == sh {
+                                // Exact duplicate found in destination!
+                                return Ok((cand_path, true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    let source_hash = hash::hash_file(source)?;
-    if hash::hash_file(&candidate)? == source_hash {
-        return Ok((candidate, true));
+    // 2. If no content duplicate exists, find an available destination filename
+    let primary = dest_dir.join(file_name);
+    if !primary.exists() {
+        return Ok((primary, false));
     }
 
     let name_path = Path::new(file_name);
@@ -88,9 +116,6 @@ fn resolve_destination(
         let candidate = dest_dir.join(&numbered);
         if !candidate.exists() {
             return Ok((candidate, false));
-        }
-        if hash::hash_file(&candidate)? == source_hash {
-            return Ok((candidate, true));
         }
     }
 
@@ -136,6 +161,16 @@ pub fn organize_by_date<P: AsRef<Path>>(
     dest_root: P,
     date: NaiveDate,
 ) -> io::Result<(PathBuf, bool)> {
+    organize_by_date_with_custom_name(source_file, dest_root, date, None)
+}
+
+/// Organizes a file into a chronological folder structure (YYYY/MM/DD) with an optional custom filename.
+pub fn organize_by_date_with_custom_name<P: AsRef<Path>>(
+    source_file: P,
+    dest_root: P,
+    date: NaiveDate,
+    custom_name: Option<&OsStr>,
+) -> io::Result<(PathBuf, bool)> {
     let source = source_file.as_ref();
     let root = dest_root.as_ref();
 
@@ -152,9 +187,10 @@ pub fn organize_by_date<P: AsRef<Path>>(
     fs::create_dir_all(&dest_dir)?;
 
     // Copy or move file
-    let file_name = source
+    let default_name = source
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid file name"))?;
+    let file_name = custom_name.unwrap_or(default_name);
 
     let (dest_file, already_present) = resolve_destination(source, &dest_dir, file_name)?;
 
@@ -205,6 +241,17 @@ pub fn organize_by_date_and_location<P: AsRef<Path>>(
     date: NaiveDate,
     location: &str,
 ) -> io::Result<(PathBuf, bool)> {
+    organize_by_date_and_location_with_custom_name(source_file, dest_root, date, location, None)
+}
+
+/// Organizes a file into a chronological folder structure with geographic location and custom filename.
+pub fn organize_by_date_and_location_with_custom_name<P: AsRef<Path>>(
+    source_file: P,
+    dest_root: P,
+    date: NaiveDate,
+    location: &str,
+    custom_name: Option<&OsStr>,
+) -> io::Result<(PathBuf, bool)> {
     let source = source_file.as_ref();
     let root = dest_root.as_ref();
 
@@ -222,9 +269,10 @@ pub fn organize_by_date_and_location<P: AsRef<Path>>(
     fs::create_dir_all(&dest_dir)?;
 
     // Copy file
-    let file_name = source
+    let default_name = source
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid file name"))?;
+    let file_name = custom_name.unwrap_or(default_name);
 
     let (dest_file, already_present) = resolve_destination(source, &dest_dir, file_name)?;
     if !already_present {
@@ -344,6 +392,30 @@ mod tests {
         let count = fs::read_dir(day_dir)?.count();
         assert_eq!(count, 1, "No duplicate copies should be created");
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_organize_by_date_different_filename_same_content_deduplicates() -> io::Result<()> {
+        let source_dir = tempdir()?;
+        let dest_dir = tempdir()?;
+        let date = NaiveDate::from_ymd_opt(2023, 10, 15).unwrap();
+
+        // Two files with completely different names (e.g. PXL_... and G_PXL_... or copy_photo.jpg)
+        let file_a = source_dir.path().join("PXL_20231015_120000.jpg");
+        let file_b = source_dir.path().join("copy_of_beach.jpg");
+        fs::write(&file_a, b"identical beach picture data 12345")?;
+        fs::write(&file_b, b"identical beach picture data 12345")?;
+
+        let (dest_a, copied_a) = organize_by_date(file_a.as_path(), dest_dir.path(), date)?;
+        let (dest_b, copied_b) = organize_by_date(file_b.as_path(), dest_dir.path(), date)?;
+
+        assert!(copied_a, "First file must be copied");
+        assert!(!copied_b, "Second file with different name but identical content must be detected as duplicate and skipped");
+        assert_eq!(dest_a, dest_b, "Should reference the existing destination file");
+
+        let day_dir = dest_a.parent().unwrap();
+        assert_eq!(fs::read_dir(day_dir)?.count(), 1, "Only one physical file in destination");
         Ok(())
     }
 
