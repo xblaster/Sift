@@ -43,13 +43,21 @@
 - [ ] 7.2 Domicile du profil, sinon lieu dominant des 60 jours précédents (signalé) ; tests des deux cas
 - [ ] 7.3 Sortie au format `[[evenement]]` avec nombre de photos par personne, périodes déjà déclarées exclues ; test qu'aucun fichier n'est modifié
 
-## 8. Documentation et intégration
+## 8. Pré-bench et garde du grand lancement
 
-- [ ] 8.1 README : `import`, `index-existing`, évènements, `suggest-events`, `undo`, changement de comportement du clustering et attribution GeoNames CC-BY 4.0 ; vérifier que chaque commande documentée s'exécute
-- [ ] 8.2 Répétition sur une copie réduite de la photothèque (quelques mois, deux personnes, un évènement) : amorçage, import simulé puis réel, évènement déclaré après coup, `undo` ; consigner les chiffres
+- [ ] 8.1 Échantillonnage réparti à graine fixe et mesures (listage, EXIF, hachage, écriture dans `.sift/bench-tmp/` supprimé à la fin) ; test que la photothèque, les sources et l'index sont identiques avant et après, y compris avec `--sans-ecriture`
+- [ ] 8.2 Estimation (durées `index-existing` et `import`, volume, part de doublons et de filtrés) et contrôles OK/ATTENTION/BLOQUANT (accès, place +10 %, profil, évènements, fichiers sans date > 5 %) ; tests place insuffisante et source sans dates
+- [ ] 8.3 Aperçu du placement de l'échantillon (personne, évènement, lieu, doublon) ; test sur un jeu avec un évènement
+- [ ] 8.4 Rapport horodaté avec empreinte du profil, et garde sur `import`/`index-existing` réels de plus de 1 000 fichiers (moins de 7 jours, non BLOQUANT, même profil, `--sans-bench`) ; tests refus, petit import et `--dry-run` permis
+- [ ] 8.5 Cible de compilation Linux x86_64 statique (musl) pour lancer Sift sur le NAS ; vérifier que `sift bench --help` s'exécute sur le NAS
+
+## 9. Documentation et intégration
+
+- [ ] 9.1 README : `import`, `index-existing`, `bench`, évènements, `suggest-events`, `undo`, changement de comportement du clustering et attribution GeoNames CC-BY 4.0 ; vérifier que chaque commande documentée s'exécute
+- [ ] 9.2 Répétition sur une copie réduite de la photothèque (quelques mois, deux personnes, un évènement) : pré-bench, amorçage, import simulé puis réel, évènement déclaré après coup, `undo` ; comparer durées réelles et estimées et consigner les chiffres
 
 ## Workflow follow-up
 
 - Purge des copies numérotées de l'ancien outil : opération séparée, simulation puis validation explicite, avant le premier import réel.
-- Mise en service sur la vraie photothèque selon le plan de migration du design, avec validation humaine entre la simulation et l'import réel.
+- Mise en service sur la vraie photothèque selon le plan de migration du design : pré-bench sur le poste et sur le NAS, validation humaine du rapport, simulation, validation humaine, puis import réel.
 - Archiver le change après réconciliation avec `implement-organize-feature`.

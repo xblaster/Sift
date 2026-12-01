@@ -97,7 +97,25 @@ partie date. L'heure EXIF est l'heure locale de l'appareil, ce qui suffit pour d
 - Domicile : position du profil, sinon lieu dominant des 60 jours précédents. La seconde option sert de
   repli, car elle se trompe après un déménagement ou de longues vacances.
 
-### D8. `organize` garde son comportement, `import` est l'entrée principale
+### D8. Pré-bench : mesurer avant le grand lancement
+- Les sources et la photothèque sont jointes par le réseau. Un import complet dure des heures et sa
+  synchro cloud se propage : on mesure d'abord sur un échantillon.
+- `sift bench` tire un échantillon réparti (dossiers et dates, graine fixe pour pouvoir rejouer), puis
+  mesure le listage, la lecture EXIF de 128 Ko, le hachage complet et l'écriture. L'écriture se fait dans
+  `.sift/bench-tmp/`, environ 50 Mo, supprimés à la fin.
+- Le nombre total de fichiers vient d'un listage complet, qui ne lit que les métadonnées. L'extrapolation
+  donne la durée et le volume ; les doublons et les filtrés viennent de l'échantillon (l'index est
+  consulté, pas modifié).
+- Le rapport `.sift/bench-AAAAMMJJ-HHMMSS.txt` contient une empreinte du profil. La garde de `import`
+  et `index-existing` lit le dernier rapport et vérifie l'âge (moins de 7 jours), l'empreinte du profil
+  et le verdict.
+- **Où lancer** : le même binaire tourne sur le poste (via SMB) ou sur le NAS (x86_64, Linux, binaire
+  statique musl, accès disque local). Le pré-bench se lance aux deux endroits et les chiffres décident
+  où tourne le grand lancement.
+- Écarté : bench intégré au `--dry-run` (il listerait tout sans mesurer les débits) ; pas de garde
+  (rien n'empêche alors de lancer 9 000 copies sur un profil faux).
+
+### D9. `organize` garde son comportement, `import` est l'entrée principale
 `organize <source> <destination>` reste utilisable seul (sans personne, donc `AAAA/MM/JJ/`). `import` lit
 le profil et appelle le même pipeline pour chaque source. Le clustering global de `organize` est
 remplacé par le clustering par évènement (BREAKING, voir la proposition).
@@ -120,11 +138,13 @@ remplacé par le clustering par évènement (BREAKING, voir la proposition).
 
 1. Purge ponctuelle des copies numérotées, hors de ce change : inventaire, validation, puis suppression.
 2. Écrire `sift.toml` et `evenements.toml` dans la photothèque à partir du script personnel.
-3. `sift index-existing`, de préférence lancé sur le NAS.
-4. `sift import --dry-run`, contrôle des chiffres, puis `sift import`.
-5. Déclarer un premier évènement, `--dry-run`, import réel, contrôle, puis `sift undo` pour essayer le
+3. `sift bench` sur le poste et sur le NAS : comparer les débits, choisir où lancer, corriger tout
+   contrôle ATTENTION ou BLOQUANT.
+4. `sift index-existing` à l'endroit retenu.
+5. `sift import --dry-run`, contrôle des chiffres face à l'estimation du pré-bench, puis `sift import`.
+6. Déclarer un premier évènement, `--dry-run`, import réel, contrôle, puis `sift undo` pour essayer le
    retour arrière, et import à nouveau.
-6. Supprimer le script personnel.
+7. Supprimer le script personnel.
 
 Retour arrière : `sift undo` pour les déplacements. Les copies faites par l'import se repèrent par
 l'index et le journal d'import.

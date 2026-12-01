@@ -25,6 +25,10 @@ Le mélange des photos de tous et le regroupement par lieu n'ont de sens que pou
 - **Détection des vacances (proposition seulement)** : `sift suggest-events` repère les périodes passées
   loin du domicile et affiche des entrées prêtes à copier dans `evenements.toml`. Rien n'est déplacé ni
   mélangé sans entrée déclarée.
+- **Pré-bench avant le grand lancement** : `sift bench` mesure sur un échantillon les accès, le débit
+  réseau (lecture, hachage, écriture) et le placement prévu, estime la durée et le volume, et rend un
+  verdict. Un import ou un amorçage réel de plus de 1 000 fichiers est refusé sans pré-bench récent non
+  bloquant.
 - **Amorçage de l'index** : avant le premier import dans une photothèque existante, l'index est rempli avec
   l'empreinte de tous les fichiers déjà présents. Aucun fichier déjà rangé n'est recopié, même sous un
   autre nom ou dans un autre dossier.
@@ -38,6 +42,8 @@ Le mélange des photos de tous et le regroupement par lieu n'ont de sens que pou
   préfixe/suffixe de nom, filtre par appareil, commande `sift import`.
 - `event-organization` : déclaration des évènements, dossier d'évènement mélangé, lieux à l'intérieur,
   déplacement des photos d'un évènement déclaré après coup, journal et retour arrière.
+- `preflight-bench` : mesures sur échantillon, estimation du grand lancement, contrôles bloquants,
+  aperçu du placement, rapport et garde avant un import réel volumineux.
 - `vacation-detection` : repérage des périodes loin du domicile et proposition d'entrées d'évènement, sans
   effet sur les fichiers.
 
