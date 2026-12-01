@@ -55,11 +55,11 @@
 - [x] 8.2 Estimation (durées `index-existing` et `import`, volume, part de doublons et de filtrés) et contrôles OK/ATTENTION/BLOQUANT (accès, place +10 %, profil, évènements, fichiers sans date > 5 %) ; tests place insuffisante et source sans dates
 - [x] 8.3 Aperçu du placement de l'échantillon (personne, évènement, lieu, doublon) ; test sur un jeu avec un évènement
 - [x] 8.4 Rapport horodaté avec empreinte du profil, et garde sur `import`/`index-existing` réels de plus de 1 000 fichiers (moins de 7 jours, non BLOQUANT, même profil, `--sans-bench`) ; tests refus, petit import et `--dry-run` permis
-- [ ] 8.5 Cible de compilation Linux x86_64 statique (musl) pour lancer Sift sur le NAS ; vérifier que `sift bench --help` s'exécute sur le NAS
+- [x] 8.5 Cible de compilation Linux x86_64 statique (musl) pour lancer Sift sur le NAS ; vérifier que `sift bench --help` s'exécute sur le NAS
 
 ## 9. Documentation et intégration
 
-- [ ] 9.1 README : `import`, `index-existing`, `bench`, évènements, `suggest-events`, `undo`, changement de comportement du clustering et attribution GeoNames CC-BY 4.0 ; vérifier que chaque commande documentée s'exécute
+- [x] 9.1 README : `import`, `index-existing`, `bench`, évènements, `suggest-events`, `undo`, changement de comportement du clustering et attribution GeoNames CC-BY 4.0 ; vérifier que chaque commande documentée s'exécute
 - [ ] 9.2 Répétition sur une copie réduite de la photothèque (quelques mois, deux personnes, un évènement) : pré-bench, amorçage, import simulé puis réel, évènement déclaré après coup, `undo` ; comparer durées réelles et estimées et consigner les chiffres
 
 ## Workflow follow-up

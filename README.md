@@ -121,6 +121,72 @@ filtre   = "pixel"                      # optional: camera captures only
 `[domicile]` (`lat`, `lon`) is optional and only used by `sift suggest-events`.
 A source whose folder is missing is reported and skipped; an incomplete source stops the run.
 
+### Where photos go
+
+| Case | Folder |
+|---|---|
+| Photo of a source (person known) | `YYYY/MM/<Person>/A_PXL_….jpg` |
+| Date inside a declared event | `YYYY/YYYY-MM <Event>/[<Place>/]` (everyone mixed, prefixes kept) |
+| `sift organize` without profile | `YYYY/MM/DD/` |
+
+### Events (`evenements.toml`)
+
+```toml
+[[evenement]]
+nom = "Seaside holidays"
+du  = 2025-07-12
+au  = 2025-07-26
+marge_heures = 6      # optional: photos up to 6 h before/after still belong to it
+```
+
+Overlapping or incomplete entries stop the run. With `--with-clustering`, an event spanning at
+least two places gets one subfolder per place (offline GeoNames); photos without GPS take the
+place of the same day. **Outside events, no place subfolder is ever created** (this replaces the
+former global clustering of `organize`).
+
+An event declared **after** its photos were filed moves them (rename, no copy) into the event
+folder. Every move is journaled in `<library>/.sift/journal-*.tsv` and can be reverted. Removing
+an entry never moves anything back by itself: run `sift undo` on its journal.
+
+### Commands
+
+```bash
+sift bench /photos                    # preflight: measures, estimates, checks (report in .sift/)
+sift bench /photos --sans-ecriture    # same, without the 50 MB write test
+sift index-existing /photos           # once, on a library that already holds photos (resumable)
+sift import /photos --dry-run         # print every copy and move, change nothing
+sift import /photos --with-clustering # copy new photos, move photos of new events
+sift undo "/photos/.sift/journal-20250801-101500.tsv"
+sift suggest-events /photos           # print candidate [[evenement]] entries, write nothing
+```
+
+Safety rules:
+- sources are only read, never modified, moved or deleted;
+- a library that holds photos but has no index is refused until `sift index-existing` ran;
+- a real `import` or `index-existing` of more than 1,000 files needs a `sift bench` report less
+  than 7 days old, made with the same profile and not BLOQUANT (`--sans-bench` overrides);
+- deduplication is by content (BLAKE3) over the whole library: a photo already present under
+  another name or folder is never copied again.
+
+The index stores library paths relative to its root, so the same library can be processed from a
+Windows share or on the NAS itself. Source stamps are absolute paths: switching machines makes
+the next import re-hash the sources once (no duplicate is created).
+
+### Running on the NAS
+
+Reading the library locally is much faster than over SMB. Build a static Linux binary:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl   # linker set in .cargo/config.toml
+```
+
+Then copy `target/x86_64-unknown-linux-musl/release/sift` to the NAS and compare `sift bench`
+from both places before choosing where the large run goes.
+
+Reverse geocoding uses [GeoNames](https://www.geonames.org/) `cities15000` (CC BY 4.0), embedded
+in the binary.
+
 ## 🏗️ How It Works
 
 ### Architecture
